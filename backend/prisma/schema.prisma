@@ -1,0 +1,177 @@
+// Prisma 7 configuration:
+// - The MySQL connection URL is loaded from DATABASE_URL in prisma.config.js.
+// - Using prisma-client-js keeps the generated client compatible with plain JavaScript ESM.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  FAN
+  ADMIN
+}
+
+enum MatchStatus {
+  UPCOMING
+  LIVE
+  COMPLETED
+  ABANDONED
+}
+
+enum InningsStatus {
+  PENDING
+  LIVE
+  COMPLETED
+}
+
+// @map keeps the exact bucket labels requested ("0-5", "6-10", "11+") in MySQL
+// while exposing valid Prisma identifiers in application code.
+enum PredictionBucket {
+  ZERO_TO_FIVE @map("0-5")
+  SIX_TO_TEN   @map("6-10")
+  ELEVEN_PLUS  @map("11+")
+}
+
+enum CommentaryStatus {
+  PENDING
+  GENERATED
+  FAILED
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String        @id @default(uuid()) @db.VarChar(36)
+  name         String        @db.VarChar(120)
+  email        String        @unique @db.VarChar(255)
+  passwordHash String        @db.VarChar(255)
+  role         Role          @default(FAN)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  predictions  Prediction[]
+  chatMessages ChatMessage[]
+}
+
+// Match uses a caller-supplied string ID (no UUID default) so required
+// literal identifiers like "demo" are supported directly.
+model Match {
+  id           String        @id @db.VarChar(64)
+  teamA        String        @db.VarChar(100)
+  teamB        String        @db.VarChar(100)
+  status       MatchStatus   @default(UPCOMING)
+  format       String        @db.VarChar(20)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  innings      Innings[]
+  deliveries   Delivery[]
+  predictions  Prediction[]
+  chatMessages ChatMessage[]
+}
+
+model Innings {
+  id            String        @id @default(uuid()) @db.VarChar(36)
+  matchId       String        @db.VarChar(64)
+  inningsNumber Int
+  battingTeam   String        @db.VarChar(100)
+  bowlingTeam   String        @db.VarChar(100)
+  status        InningsStatus @default(PENDING)
+  createdAt     DateTime      @default(now())
+
+  // Restrict prevents accidental deletion of match history.
+  match         Match         @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  deliveries    Delivery[]
+  predictions   Prediction[]
+
+  @@unique([matchId, inningsNumber])
+}
+
+model Delivery {
+  id            String      @id @default(uuid()) @db.VarChar(36)
+  matchId       String      @db.VarChar(64)
+  inningsId     String      @db.VarChar(36)
+  seq           Int
+  overNumber    Int
+  ballNumber    Int
+  batter        String      @db.VarChar(120)
+  bowler        String      @db.VarChar(120)
+  batterRuns    Int
+  extras        Int         @default(0)
+  // Stored separately from batterRuns for fast totals and replay queries.
+  totalRuns     Int
+  isLegal       Boolean     @default(true)
+  isWicket      Boolean     @default(false)
+  extrasType    String?     @db.VarChar(32)
+  dismissalType String?     @db.VarChar(32)
+  createdAt     DateTime    @default(now())
+
+  // Restrict preserves append-only ball-by-ball match history.
+  match         Match       @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  innings       Innings     @relation(fields: [inningsId], references: [id], onDelete: Restrict)
+  commentary    Commentary?
+
+  // Enforces unique sequence per match and indexes (matchId, seq) lookups.
+  @@unique([matchId, seq])
+  // Supports retrieving an innings' deliveries in over/ball order.
+  @@index([inningsId, overNumber, ballNumber])
+}
+
+model Prediction {
+  id         String           @id @default(uuid()) @db.VarChar(36)
+  userId     String           @db.VarChar(36)
+  matchId    String           @db.VarChar(64)
+  inningsId  String           @db.VarChar(36)
+  overNumber Int
+  bucket     PredictionBucket
+  points     Int              @default(0)
+  createdAt  DateTime         @default(now())
+
+  // Restrict preserves user-generated prediction records.
+  user       User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  match      Match            @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  innings    Innings          @relation(fields: [inningsId], references: [id], onDelete: Restrict)
+
+  // Enforces one prediction per user per innings per over.
+  @@unique([userId, inningsId, overNumber])
+  // Supports settling/fetching all predictions for a given over.
+  @@index([matchId, inningsId, overNumber])
+}
+
+model ChatMessage {
+  id        String   @id @default(uuid()) @db.VarChar(36)
+  userId    String   @db.VarChar(36)
+  matchId   String   @db.VarChar(64)
+  text      String   @db.Text
+  createdAt DateTime @default(now())
+
+  // Restrict preserves user-generated chat history.
+  user      User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  match     Match    @relation(fields: [matchId], references: [id], onDelete: Restrict)
+
+  // Supports chronological chat feeds per match and per-user lookups.
+  @@index([matchId, createdAt])
+  @@index([userId])
+}
+
+model Commentary {
+  id         String           @id @default(uuid()) @db.VarChar(36)
+  deliveryId String           @unique @db.VarChar(36)
+  // Nullable so PENDING and FAILED records do not need placeholder empty text.
+  text       String?          @db.Text
+  status     CommentaryStatus @default(PENDING)
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  // Restrict prevents orphaned/deleted commentary tied to match history.
+  delivery   Delivery         @relation(fields: [deliveryId], references: [id], onDelete: Restrict)
+}
