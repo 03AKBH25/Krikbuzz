@@ -13,9 +13,14 @@ export function createInningsState({
   battingTeam,
   bowlingTeam,
   status = INNINGS_STATUS.PENDING,
+  target = null,
 } = {}) {
   if (!Number.isInteger(inningsNumber) || inningsNumber < 1) {
     throw new Error("inningsNumber must be a positive integer.");
+  }
+
+  if (target !== null && (!Number.isInteger(target) || target < 1)) {
+    throw new Error("target must be null or a positive integer.");
   }
 
   if (!battingTeam || typeof battingTeam.id !== "string" || !Array.isArray(battingTeam.players)) {
@@ -49,6 +54,7 @@ export function createInningsState({
     battingTeamId: battingTeam.id,
     bowlingTeamId: bowlingTeam.id,
     status,
+    target,
     score: 0,
     wickets: 0,
     legalBalls: 0,

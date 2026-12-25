@@ -77,6 +77,7 @@ export function createMatchState({
         teamB: normalizedTeamB,
       },
       currentInningsNumber: 1,
+      result: null,
       innings,
     },
   };

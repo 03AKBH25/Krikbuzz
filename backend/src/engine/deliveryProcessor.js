@@ -1,5 +1,11 @@
 import { EXTRAS_TYPES, createDeliveryEvent } from "./deliveryEvent.js";
 import { BOWLER_CREDITED_DISMISSALS, validateDelivery } from "./deliveryRules.js";
+import { INNINGS_STATUS } from "./inningsState.js";
+import {
+  determineMatchResult,
+  getInningsCompletionReason,
+} from "./matchLifecycle.js";
+import { MATCH_STATUS } from "./matchState.js";
 import {
   applyOverProgression,
   replaceDismissedBatter,
@@ -114,6 +120,14 @@ export function processDelivery(match, deliveryInput = {}) {
     (entry) => entry.inningsNumber === validated.inningsNumber
   );
 
+  if (nextMatch.state.status === MATCH_STATUS.UPCOMING) {
+    nextMatch.state.status = MATCH_STATUS.LIVE;
+  }
+
+  if (innings.status === INNINGS_STATUS.PENDING) {
+    innings.status = INNINGS_STATUS.LIVE;
+  }
+
   innings.score += event.totalRuns;
 
   if (validated.isLegal) {
@@ -142,10 +156,31 @@ export function processDelivery(match, deliveryInput = {}) {
 
   const overCompleted = applyOverProgression(innings, nextMatch.config, validated.isLegal);
 
+  const inningsEndReason = getInningsCompletionReason(innings, nextMatch.config);
+  const inningsCompleted = inningsEndReason !== null;
+  let matchCompleted = false;
+
+  if (inningsCompleted) {
+    innings.status = INNINGS_STATUS.COMPLETED;
+    innings.needsNextBowler = false;
+
+    if (innings.inningsNumber === 2) {
+      const firstInnings = nextMatch.state.innings.find(
+        (entry) => entry.inningsNumber === 1
+      );
+      nextMatch.state.status = MATCH_STATUS.COMPLETED;
+      nextMatch.state.result = determineMatchResult(firstInnings, innings);
+      matchCompleted = true;
+    }
+  }
+
   return {
     match: nextMatch,
     event,
     overCompleted,
     dismissedPlayerId: validated.dismissedPlayerId,
+    inningsCompleted,
+    matchCompleted,
+    inningsEndReason,
   };
 }

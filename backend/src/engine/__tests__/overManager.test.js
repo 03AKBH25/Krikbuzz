@@ -557,10 +557,12 @@ describe("Stage 3C: Strike rotation, wicket replacement, and over management", (
       seq: 2,
     });
     assert.equal(allOut.dismissedPlayerId, "ind-3");
+    assert.equal(allOut.inningsCompleted, true);
     assert.equal(allOut.match.state.innings[0].wickets, 2);
+    assert.equal(allOut.match.state.innings[0].status, "COMPLETED");
     assert.throws(
       () => processDelivery(allOut.match, { batterRuns: 0, seq: 3 }),
-      /maxWickets/
+      /innings #1 is completed/
     );
   });
 

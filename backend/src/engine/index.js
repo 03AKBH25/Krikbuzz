@@ -17,3 +17,21 @@ export {
   validateIncomingBatter,
   selectNextBowler,
 } from "./overManager.js";
+export {
+  INNINGS_END_REASON,
+  MATCH_OUTCOME,
+  getInningsCompletionReason,
+  determineMatchResult,
+  startSecondInnings,
+  completeMatch,
+  replaceBatter,
+} from "./matchLifecycle.js";
+export { assertMatchInvariants } from "./invariants.js";
+export {
+  createMatch,
+  recordDelivery,
+  chooseNextBowler,
+  replaceDismissedPlayer,
+  beginSecondInnings,
+  getMatchSummary,
+} from "./matchEngine.js";
