@@ -53,6 +53,9 @@ export function createInningsState({
     wickets: 0,
     legalBalls: 0,
     currentOver: 0,
+    currentOverLegalBalls: 0,
+    previousBowlerId: null,
+    needsNextBowler: false,
     extras: {
       total: 0,
       wides: 0,
