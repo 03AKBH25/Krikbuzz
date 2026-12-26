@@ -1,79 +1,96 @@
-import React, { useState } from "react";
+import { useEffect, useState } from "react";
+import { getMatchCenter } from "./lib/api.js";
+import { MatchDashboard } from "./components/MatchDashboard.jsx";
+import { ErrorState, LoadingState } from "./components/States.jsx";
+import { AccountPanel } from "./components/AccountPanel.jsx";
+import { useAuth } from "./hooks/useAuth.js";
 import "./App.css";
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL;
+export default function App() {
+  const [matchInput, setMatchInput] = useState("demo");
+  const [matchId, setMatchId] = useState("demo");
+  const [matchCenter, setMatchCenter] = useState(null);
+  const [requestState, setRequestState] = useState({ status: "loading", error: null });
+  const [refreshKey, setRefreshKey] = useState(0);
+  const auth = useAuth();
 
-function App() {
-  const [status, setStatus] = useState("idle");
-  const [message, setMessage] = useState("Not checked yet.");
+  useEffect(() => {
+    const controller = new AbortController();
+    setRequestState({ status: "loading", error: null });
 
-  async function handleCheckConnection() {
-    if (!API_BASE_URL) {
-      setStatus("error");
-      setMessage(
-        "VITE_API_BASE_URL is not configured. Copy frontend/.env.example to frontend/.env and restart the dev server."
-      );
-      return;
-    }
+    getMatchCenter(matchId, { signal: controller.signal })
+      .then((data) => {
+        setMatchCenter(data);
+        setRequestState({ status: "ready", error: null });
+      })
+      .catch((error) => {
+        if (error.name === "AbortError") return;
+        setMatchCenter(null);
+        setRequestState({ status: "error", error });
+      });
 
-    setStatus("loading");
-    setMessage("Checking backend connection...");
+    return () => controller.abort();
+  }, [matchId, refreshKey]);
 
-    const normalizedBaseUrl = API_BASE_URL.replace(/\/+$/, "");
-
-    try {
-      const response = await fetch(`${normalizedBaseUrl}/api/health`);
-
-      if (!response.ok) {
-        throw new Error(`Server responded with HTTP ${response.status}.`);
-      }
-
-      const data = await response.json();
-
-      if (data && data.status === "ok") {
-        setStatus("success");
-        setMessage('Connected successfully. Backend responded with { "status": "ok" }.');
-      } else {
-        setStatus("error");
-        setMessage("Backend responded, but returned an unexpected payload.");
-      }
-    } catch (error) {
-      setStatus("error");
-      setMessage(
-        `Could not reach the backend server. Make sure it is running and CORS is configured. (${error.message})`
-      );
-    }
+  function submitMatch(event) {
+    event.preventDefault();
+    const nextMatchId = matchInput.trim();
+    if (!nextMatchId) return;
+    if (nextMatchId === matchId) setRefreshKey((value) => value + 1);
+    else setMatchId(nextMatchId);
   }
 
   return (
-    <main className="page">
-      <section className="card" aria-labelledby="app-title">
-        <h1 id="app-title" className="title">
-          Krikbuzz Live
-        </h1>
-        <p className="description">Your real-time cricket match centre.</p>
-
-        <button
-          type="button"
-          className="check-button"
-          onClick={handleCheckConnection}
-          disabled={status === "loading"}
-        >
-          {status === "loading" ? "Checking..." : "Check Backend Connection"}
-        </button>
-
-        <div className={`status-box status-${status}`} role="status" aria-live="polite">
-          <span className="status-label">
-            {status === "idle" && "Status: Idle"}
-            {status === "loading" && "Status: Loading"}
-            {status === "success" && "Status: Connected"}
-            {status === "error" && "Status: Error"}
-          </span>
-          <p className="status-message">{message}</p>
+    <main className="app-shell">
+      <header className="topbar">
+        <a className="brand" href="#main" aria-label="Krikbuzz Live home">
+          <span className="brand-mark" aria-hidden="true">K</span>
+          <span className="brand-wordmark">Krikbuzz<span>LIVE</span></span>
+        </a>
+        <div className="topbar-right">
+          <span className="edition-label">THE MATCH CENTRE</span>
+          <span className="topbar-divider" aria-hidden="true" />
+          <span className="snapshot-indicator"><span /> Persisted match data</span>
         </div>
+        <AccountPanel auth={auth} />
+      </header>
+
+      <section className="intro-row" aria-label="Match centre">
+        <div>
+          <p className="eyebrow">CRICKET · LIVE COVERAGE</p>
+          <h1>Match centre</h1>
+          <p className="intro-copy">The score, the spell, every delivery that matters.</p>
+        </div>
+        <form className="match-picker" onSubmit={submitMatch}>
+          <label htmlFor="match-id">Match ID</label>
+          <div className="match-picker-control">
+            <input
+              id="match-id"
+              value={matchInput}
+              onChange={(event) => setMatchInput(event.target.value)}
+              placeholder="Try demo"
+              maxLength={64}
+              autoComplete="off"
+            />
+            <button type="submit" disabled={!matchInput.trim() || requestState.status === "loading"}>
+              {requestState.status === "loading" ? "Loading" : "Open match"}
+            </button>
+          </div>
+        </form>
       </section>
+
+      <div id="main" className="dashboard-content">
+        {requestState.status === "loading" && <LoadingState />}
+        {requestState.status === "error" && (
+          <ErrorState error={requestState.error} matchId={matchId} onRetry={() => setRefreshKey((value) => value + 1)} />
+        )}
+        {requestState.status === "ready" && matchCenter && <MatchDashboard data={matchCenter} matchId={matchId} user={auth.user} />}
+      </div>
+
+      <footer className="site-footer">
+        <span>Krikbuzz Live</span>
+        <span>Score data from the persisted match snapshot</span>
+      </footer>
     </main>
   );
 }
-
-export default App;
