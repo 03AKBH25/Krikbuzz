@@ -60,6 +60,7 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
     dismissalProbabilities = undefined,
     getTimestamp = undefined,
     scheduler = undefined,
+    persistence = undefined,
     workerFactory = createSimulatorWorker,
     onDelivery = undefined,
     onInningsComplete = undefined,
@@ -99,6 +100,8 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
       ? ORCHESTRATOR_STATUS.COMPLETED
       : ORCHESTRATOR_STATUS.IDLE;
   let nextSeq = initialSeq;
+  let lastSeq = initialSeq > 1 ? initialSeq - 1 : null;
+  let snapshotVersion = persistence?.initialVersion ?? 0;
   let lastError = null;
   let activeWorker = null;
   let breakTimer = null;
@@ -197,11 +200,28 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
     const workerOptions = {
       initialSeq: nextSeq,
       scheduler: { setTimeout: scheduleFn, clearTimeout: cancelFn },
+      ...(persistence?.repository
+        ? {
+            persistence: {
+              repository: persistence.repository,
+              matchId: persistence.matchId ?? instanceId ?? currentMatch.state.matchId,
+              initialVersion: snapshotVersion,
+            },
+          }
+        : {}),
       onDelivery: (payload) => {
         if (token !== lifecycleToken) {
           return;
         }
         currentMatch = payload.match;
+        if (payload.snapshotVersion !== undefined) {
+          snapshotVersion = payload.snapshotVersion;
+        } else if (activeWorker?.getSnapshotVersion) {
+          snapshotVersion = activeWorker.getSnapshotVersion();
+        }
+        if (payload.event?.seq !== undefined) {
+          lastSeq = payload.event.seq;
+        }
         if (activeWorker) {
           nextSeq = activeWorker.getNextSeq();
         }
@@ -215,6 +235,11 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
           return;
         }
         currentMatch = payload.match;
+        if (payload.snapshotVersion !== undefined) {
+          snapshotVersion = payload.snapshotVersion;
+        } else if (activeWorker?.getSnapshotVersion) {
+          snapshotVersion = activeWorker.getSnapshotVersion();
+        }
         if (activeWorker) {
           nextSeq = activeWorker.getNextSeq();
         }
@@ -225,6 +250,11 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
           return;
         }
         currentMatch = payload.match;
+        if (payload.snapshotVersion !== undefined) {
+          snapshotVersion = payload.snapshotVersion;
+        } else if (activeWorker?.getSnapshotVersion) {
+          snapshotVersion = activeWorker.getSnapshotVersion();
+        }
         finalizeCompletedMatch(token, payload.match, payload.lastDelivery ?? null);
       },
       onError: (payload) => {
@@ -261,9 +291,16 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
       workerOptions.getTimestamp = getTimestamp;
     }
 
-    const worker = workerFactory(currentMatch, workerOptions);
-    activeWorker = worker;
-    worker.start();
+
+    let worker;
+    try {
+      worker = workerFactory(currentMatch, workerOptions);
+      activeWorker = worker;
+      worker.start();
+    } catch (error) {
+      handleOrchestratorError(token, error, "workerFactory");
+      return;
+    }
 
     // If worker synchronously completed or paused during start, avoid keeping a stale ref
     // if the lifecycle already transitioned away.
@@ -287,6 +324,53 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
 
     try {
       const nextMatch = beginSecondInnings(currentMatch);
+
+      if (
+        persistence?.repository &&
+        typeof persistence.repository.persistInningsTransition === "function"
+      ) {
+        const matchId = persistence.matchId ?? instanceId ?? nextMatch.state.matchId;
+        Promise.resolve(
+          persistence.repository.persistInningsTransition({
+            matchId,
+            expectedVersion: snapshotVersion,
+            match: nextMatch,
+          })
+        )
+          .then((transitionResult) => {
+            isTransitioning = false;
+            if (token !== lifecycleToken || status !== ORCHESTRATOR_STATUS.INNINGS_BREAK) {
+              return;
+            }
+            if (transitionResult?.version !== undefined) {
+              snapshotVersion = transitionResult.version;
+            }
+            currentMatch = nextMatch;
+            status = ORCHESTRATOR_STATUS.SECOND_INNINGS;
+
+            safeInvoke(
+              onSecondInningsStart,
+              {
+                match: currentMatch,
+                inningsNumber: 2,
+                target: currentMatch.state.innings[1]?.target ?? null,
+                instanceId,
+                snapshotVersion,
+              },
+              onError
+            );
+
+            if (token === lifecycleToken && status === ORCHESTRATOR_STATUS.SECOND_INNINGS) {
+              launchWorkerForCurrentInnings(token);
+            }
+          })
+          .catch((error) => {
+            isTransitioning = false;
+            handleOrchestratorError(token, error, "persistence");
+          });
+        return;
+      }
+
       currentMatch = nextMatch;
       status = ORCHESTRATOR_STATUS.SECOND_INNINGS;
 
@@ -304,10 +388,10 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
       if (token === lifecycleToken && status === ORCHESTRATOR_STATUS.SECOND_INNINGS) {
         launchWorkerForCurrentInnings(token);
       }
-    } catch (error) {
-      handleOrchestratorError(token, error, "transition");
-    } finally {
       isTransitioning = false;
+    } catch (error) {
+      isTransitioning = false;
+      handleOrchestratorError(token, error, "transition");
     }
   }
 
@@ -455,6 +539,9 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
     getInstanceId: () => instanceId,
     getLastError: () => lastError,
     getActiveWorkerCount: () => (activeWorker ? 1 : 0),
+    getWorkerStatus: () => activeWorker?.getStatus?.() ?? null,
     getNextSeq: () => nextSeq,
+    getLastSeq: () => lastSeq,
+    getSnapshotVersion: () => snapshotVersion,
   };
 }

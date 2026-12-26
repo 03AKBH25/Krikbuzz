@@ -16,6 +16,7 @@ export {
   DEFAULT_DELIVERY_INTERVAL_MS,
   WORKER_STATUS,
   PAUSE_REASON,
+  getMaxOversPerBowler,
   selectEligibleBowler,
   createSimulatorWorker,
 } from "./simulatorWorker.js";

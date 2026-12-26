@@ -26,6 +26,175 @@ export const PAUSE_REASON = Object.freeze({
   STOPPED: "STOPPED",
 });
 
+const DEFINITIVE_ROLLBACK_ERROR_CODES = new Set([
+  "OPTIMISTIC_CONCURRENCY_CONFLICT",
+  "DUPLICATE_SEQUENCE",
+  "INVALID_VERSION",
+  "MISSING_INNINGS",
+]);
+
+function cloneMatchSnapshot(match) {
+  if (!match || typeof match !== "object") {
+    return match;
+  }
+
+  return {
+    config:
+      match.config && typeof match.config === "object"
+        ? Object.isFrozen(match.config)
+          ? match.config
+          : Object.freeze(structuredClone(match.config))
+        : match.config,
+    state:
+      match.state && typeof match.state === "object"
+        ? structuredClone(match.state)
+        : match.state,
+  };
+}
+
+function cloneResult(result) {
+  if (result === null || typeof result !== "object") {
+    return result;
+  }
+  return Object.freeze({ ...result });
+}
+
+function cloneDeliveryResult(deliveryResult) {
+  if (!deliveryResult || typeof deliveryResult !== "object") {
+    return deliveryResult;
+  }
+  return {
+    ...deliveryResult,
+    match: cloneMatchSnapshot(deliveryResult.match),
+    event:
+      deliveryResult.event && typeof deliveryResult.event === "object"
+        ? { ...deliveryResult.event }
+        : deliveryResult.event,
+  };
+}
+
+function isThenable(value) {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof value.then === "function"
+  );
+}
+
+function isAmbiguousCommitError(error) {
+  if (error?.ambiguous === false) {
+    return false;
+  }
+  if (error?.ambiguous === true) {
+    return true;
+  }
+  if (error?.code && DEFINITIVE_ROLLBACK_ERROR_CODES.has(error.code)) {
+    return false;
+  }
+  return true;
+}
+
+function validatePersistenceOption(persistence) {
+  if (persistence === undefined || persistence === null) {
+    return null;
+  }
+
+  if (typeof persistence !== "object" || Array.isArray(persistence)) {
+    throw new Error("persistence must be an object when provided.");
+  }
+
+  const {
+    repository = undefined,
+    matchId = undefined,
+    initialVersion = 0,
+    generateDeliveryId = undefined,
+  } = persistence;
+
+  if (repository !== undefined) {
+    if (
+      repository === null ||
+      typeof repository !== "object" ||
+      typeof repository.commitDelivery !== "function"
+    ) {
+      throw new Error("persistence.repository must expose a commitDelivery() function.");
+    }
+  }
+
+  if (matchId !== undefined && (typeof matchId !== "string" || matchId.trim() === "")) {
+    throw new Error("persistence.matchId must be a non-empty string when provided.");
+  }
+
+  if (!Number.isInteger(initialVersion) || initialVersion < 0) {
+    throw new Error("persistence.initialVersion must be a non-negative integer.");
+  }
+
+  if (generateDeliveryId !== undefined && typeof generateDeliveryId !== "function") {
+    throw new Error("persistence.generateDeliveryId must be a function when provided.");
+  }
+
+  return repository
+    ? {
+        repository,
+        matchId: matchId?.trim() ?? undefined,
+        initialVersion,
+        generateDeliveryId,
+      }
+    : null;
+}
+
+function validateCommitResult(
+  commitResult,
+  { matchId, expectedVersion, expectedSeq, deliveryId }
+) {
+  if (
+    commitResult === null ||
+    typeof commitResult !== "object" ||
+    Array.isArray(commitResult)
+  ) {
+    return new Error("commitDelivery() must resolve to a plain result object.");
+  }
+
+  if (commitResult.matchId !== matchId) {
+    return new Error(
+      `commitDelivery() result matchId mismatch (expected "${matchId}", received "${commitResult.matchId}").`
+    );
+  }
+
+  if (typeof commitResult.deliveryId !== "string" || commitResult.deliveryId.trim() === "") {
+    return new Error("commitDelivery() result must include a non-empty deliveryId string.");
+  }
+
+  if (
+    commitResult.clientDeliveryId !== undefined &&
+    commitResult.clientDeliveryId !== deliveryId
+  ) {
+    return new Error(
+      `commitDelivery() result clientDeliveryId mismatch (expected "${deliveryId}", received "${commitResult.clientDeliveryId}").`
+    );
+  }
+
+  const expectedNextVersion = expectedVersion + 1;
+  if (
+    !Number.isInteger(commitResult.version) ||
+    commitResult.version !== expectedNextVersion
+  ) {
+    return new Error(
+      `commitDelivery() result version mismatch (expected ${expectedNextVersion}, received ${commitResult.version}).`
+    );
+  }
+
+  if (
+    !Number.isInteger(commitResult.lastSeq) ||
+    commitResult.lastSeq !== expectedSeq
+  ) {
+    return new Error(
+      `commitDelivery() result lastSeq mismatch (expected ${expectedSeq}, received ${commitResult.lastSeq}).`
+    );
+  }
+
+  return null;
+}
+
 function getTeamById(state, teamId) {
   if (state?.teams?.teamA?.id === teamId) {
     return state.teams.teamA;
@@ -36,24 +205,56 @@ function getTeamById(state, teamId) {
   return null;
 }
 
+export function getMaxOversPerBowler(config) {
+  if (config?.maxOversPerBowler !== undefined) {
+    if (!Number.isInteger(config.maxOversPerBowler) || config.maxOversPerBowler < 1) {
+      throw new Error("config.maxOversPerBowler must be a positive integer.");
+    }
+    return config.maxOversPerBowler;
+  }
+
+  if (Number.isInteger(config?.oversPerInnings) && config.oversPerInnings >= 1) {
+    // Derive limited-overs per-bowler quota from innings length without hardcoding T20 (4 overs for 20, 10 for 50).
+    return Math.ceil(config.oversPerInnings / 5);
+  }
+
+  return null;
+}
+
 export function selectEligibleBowler(match, innings) {
   const bowlingTeam = getTeamById(match.state, innings.bowlingTeamId);
   if (!bowlingTeam || !Array.isArray(bowlingTeam.players)) {
     return null;
   }
 
-  const eligible = bowlingTeam.players.filter(
-    (player) =>
-      player &&
-      player.id !== innings.previousBowlerId &&
-      Boolean(innings.bowlingStats?.[player.id])
-  );
+  const maxOversPerBowler = getMaxOversPerBowler(match.config);
+  const ballsPerOver = match.config?.ballsPerOver ?? 6;
+  const maxBallsPerBowler =
+    maxOversPerBowler !== null ? maxOversPerBowler * ballsPerOver : null;
+
+  const eligible = bowlingTeam.players.filter((player) => {
+    if (!player || player.id === innings.previousBowlerId) {
+      return false;
+    }
+
+    const stats = innings.bowlingStats?.[player.id];
+    if (!stats) {
+      return false;
+    }
+
+    if (maxBallsPerBowler !== null && stats.legalBalls >= maxBallsPerBowler) {
+      return false;
+    }
+
+    return true;
+  });
 
   if (eligible.length === 0) {
     return null;
   }
 
-  // Deterministically rotate through eligible bowlers by choosing fewest legal balls bowled.
+  // Deterministically rotate through eligible bowlers by choosing fewest legal balls bowled,
+  // preserving roster order on ties (strict `<`).
   let chosen = eligible[0];
   let minBalls = innings.bowlingStats[chosen.id].legalBalls;
 
@@ -85,25 +286,44 @@ function findNextEligibleBatter(innings) {
   );
 }
 
+/**
+ * Callback contract:
+ * - Callbacks are synchronous, fire-and-forget observers invoked in deterministic order.
+ * - Both synchronous throws and returned Promise rejections are captured and forwarded
+ *   to `onError` with `{ error, source: "callback", match }` (never crashing or stalling).
+ * - Failures inside `onError` itself are swallowed to avoid recursive loops.
+ */
 function safeInvoke(callback, payload, onError, isErrorCallback = false) {
   if (typeof callback !== "function") {
     return;
   }
 
-  try {
-    callback(payload);
-  } catch (error) {
+  const reportCallbackError = (error) => {
     if (!isErrorCallback && typeof onError === "function") {
       try {
-        onError({
+        const res = onError({
           error,
           source: "callback",
-          match: payload?.match ?? null,
+          match: payload?.match ? cloneMatchSnapshot(payload.match) : null,
         });
+        if (isThenable(res)) {
+          res.then(undefined, () => {
+            // Never allow a rejecting error callback to cause unhandled rejections.
+          });
+        }
       } catch {
         // Never allow a failing error callback to corrupt worker lifecycle state.
       }
     }
+  };
+
+  try {
+    const result = callback(payload);
+    if (isThenable(result)) {
+      result.then(undefined, reportCallbackError);
+    }
+  } catch (error) {
+    reportCallbackError(error);
   }
 }
 
@@ -121,6 +341,7 @@ export function createSimulatorWorker(initialMatch, options = {}) {
     dismissalProbabilities = undefined,
     getTimestamp = undefined,
     scheduler = undefined,
+    persistence = undefined,
     onDelivery = undefined,
     onInningsComplete = undefined,
     onMatchComplete = undefined,
@@ -144,55 +365,220 @@ export function createSimulatorWorker(initialMatch, options = {}) {
     throw new Error("scheduler must provide setTimeout and clearTimeout functions.");
   }
 
-  let currentMatch = initialMatch;
+  const validatedPersistence = validatePersistenceOption(persistence);
+
+  // Clone initial match so external mutations cannot corrupt worker state.
+  let currentMatch = cloneMatchSnapshot(initialMatch);
   let status = WORKER_STATUS.IDLE;
   let pauseReason = null;
   let lastError = null;
   let nextSeq = initialSeq;
+  let lastSeq = null;
+  let snapshotVersion = validatedPersistence?.initialVersion ?? 0;
   let isProcessing = false;
   let timerHandle = null;
   let runToken = 0;
+  let matchCompletionNotified = false;
+  let pendingCommit = null;
+  let ambiguousCommit = null;
+
+  function notifyMatchComplete(payload) {
+    if (matchCompletionNotified) {
+      return;
+    }
+    matchCompletionNotified = true;
+    safeInvoke(onMatchComplete, payload, onError);
+  }
 
   function clearPendingTimer() {
-    if (timerHandle !== null) {
-      cancelFn(timerHandle);
+    if (timerHandle === null || timerHandle === undefined) {
       timerHandle = null;
+      return;
+    }
+
+    const handleToClear = timerHandle;
+    timerHandle = null;
+
+    try {
+      cancelFn(handleToClear);
+    } catch (error) {
+      // Never allow clearTimeout failures to abort lifecycle transitions or retain stale handles.
+      safeInvoke(
+        onError,
+        {
+          error,
+          source: "scheduler",
+          operation: "clearTimeout",
+          match: cloneMatchSnapshot(currentMatch),
+        },
+        onError,
+        true
+      );
     }
   }
 
-  function transitionToPaused(reason, error = null) {
-    clearPendingTimer();
+  function transitionToPaused(reason, error = null, errorSource = undefined) {
     runToken += 1;
     status = WORKER_STATUS.PAUSED;
     pauseReason = reason;
     lastError = error;
+    clearPendingTimer();
 
     if (error !== null) {
-      safeInvoke(onError, { error, reason, match: currentMatch }, onError, true);
+      safeInvoke(
+        onError,
+        {
+          error,
+          reason,
+          ...(errorSource ? { source: errorSource } : {}),
+          match: cloneMatchSnapshot(currentMatch),
+        },
+        onError,
+        true
+      );
     }
 
-    safeInvoke(onPause, { reason, error, match: currentMatch }, onError);
+    safeInvoke(
+      onPause,
+      { reason, error, match: cloneMatchSnapshot(currentMatch) },
+      onError
+    );
   }
 
   function transitionToStopped(reason) {
-    clearPendingTimer();
     runToken += 1;
     status = WORKER_STATUS.STOPPED;
     pauseReason = reason;
+    clearPendingTimer();
 
-    safeInvoke(onStop, { reason, match: currentMatch }, onError);
+    safeInvoke(
+      onStop,
+      { reason, match: cloneMatchSnapshot(currentMatch) },
+      onError
+    );
   }
 
   function scheduleNextTick(token) {
     if (status !== WORKER_STATUS.RUNNING || token !== runToken) {
-      return;
+      return false;
     }
 
     clearPendingTimer();
-    timerHandle = scheduleFn(() => {
-      timerHandle = null;
-      runTick(token);
-    }, intervalMs);
+
+    if (status !== WORKER_STATUS.RUNNING || token !== runToken) {
+      return false;
+    }
+
+    let firedSynchronously = false;
+    let handle;
+    try {
+      handle = scheduleFn(() => {
+        firedSynchronously = true;
+        timerHandle = null;
+        runTick(token);
+      }, intervalMs);
+    } catch (error) {
+      if (status === WORKER_STATUS.RUNNING && token === runToken) {
+        transitionToPaused(PAUSE_REASON.ERROR, error, "scheduler");
+      }
+      return false;
+    }
+
+    if (!firedSynchronously) {
+      if (status === WORKER_STATUS.RUNNING && token === runToken) {
+        if (handle !== null && handle !== undefined) {
+          timerHandle = handle;
+        }
+      } else if (handle !== null && handle !== undefined) {
+        try {
+          cancelFn(handle);
+        } catch (cancelError) {
+          safeInvoke(
+            onError,
+            {
+              error: cancelError,
+              source: "scheduler",
+              operation: "clearTimeout",
+              match: cloneMatchSnapshot(currentMatch),
+            },
+            onError,
+            true
+          );
+        }
+      }
+    }
+
+    return true;
+  }
+
+  function finalizeTick(token, deliveryResult) {
+    // Commit latest match state, version, and sequence before invoking callbacks so a
+    // callback failure can never corrupt state or replay the same delivery.
+    currentMatch = deliveryResult.match;
+    lastSeq = deliveryResult.event.seq;
+    nextSeq += 1;
+
+    safeInvoke(
+      onDelivery,
+      {
+        match: cloneMatchSnapshot(currentMatch),
+        result: cloneDeliveryResult(deliveryResult),
+        event: { ...deliveryResult.event },
+        snapshotVersion,
+      },
+      onError
+    );
+
+    // If a callback stopped or paused the worker, honor it without overwriting status.
+    if (status !== WORKER_STATUS.RUNNING || token !== runToken) {
+      return false;
+    }
+
+    if (deliveryResult.matchCompleted) {
+      transitionToStopped(PAUSE_REASON.MATCH_COMPLETED);
+      notifyMatchComplete({
+        match: cloneMatchSnapshot(currentMatch),
+        result: cloneResult(currentMatch.state.result),
+        lastDelivery: cloneDeliveryResult(deliveryResult),
+        snapshotVersion,
+      });
+      return false;
+    }
+
+    if (deliveryResult.inningsCompleted) {
+      transitionToPaused(PAUSE_REASON.INNINGS_COMPLETED);
+      safeInvoke(
+        onInningsComplete,
+        {
+          match: cloneMatchSnapshot(currentMatch),
+          inningsNumber: deliveryResult.event.inningsNumber,
+          reason: deliveryResult.inningsEndReason,
+          lastDelivery: cloneDeliveryResult(deliveryResult),
+          snapshotVersion,
+        },
+        onError
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  function buildDeliveryId({ matchId, seq, deliveryInput, deliveryResult }) {
+    if (validatedPersistence?.generateDeliveryId) {
+      const customId = validatedPersistence.generateDeliveryId({
+        matchId,
+        seq,
+        deliveryInput,
+        deliveryResult,
+      });
+      if (typeof customId !== "string" || customId.trim() === "") {
+        throw new Error("persistence.generateDeliveryId() must return a non-empty string.");
+      }
+      return customId.trim();
+    }
+
+    return `${matchId}:seq:${seq}`;
   }
 
   function runTick(token) {
@@ -202,6 +588,7 @@ export function createSimulatorWorker(initialMatch, options = {}) {
 
     isProcessing = true;
     let shouldScheduleNext = false;
+    let deferredCommit = false;
 
     try {
       assertMatchInvariants(currentMatch);
@@ -210,7 +597,10 @@ export function createSimulatorWorker(initialMatch, options = {}) {
 
       if (state.status === MATCH_STATUS.COMPLETED) {
         transitionToStopped(PAUSE_REASON.MATCH_COMPLETED);
-        safeInvoke(onMatchComplete, { match: currentMatch, result: state.result }, onError);
+        notifyMatchComplete({
+          match: cloneMatchSnapshot(currentMatch),
+          result: cloneResult(state.result),
+        });
         return;
       }
 
@@ -238,7 +628,10 @@ export function createSimulatorWorker(initialMatch, options = {}) {
         transitionToPaused(PAUSE_REASON.INNINGS_COMPLETED);
         safeInvoke(
           onInningsComplete,
-          { match: currentMatch, inningsNumber: innings.inningsNumber },
+          {
+            match: cloneMatchSnapshot(currentMatch),
+            inningsNumber: innings.inningsNumber,
+          },
           onError
         );
         return;
@@ -310,6 +703,28 @@ export function createSimulatorWorker(initialMatch, options = {}) {
         return;
       }
 
+      // Enforce per-bowler over limit when starting a fresh over with a pre-assigned bowler.
+      const maxOversPerBowler = getMaxOversPerBowler(workingMatch.config);
+      const maxBallsPerBowler =
+        maxOversPerBowler !== null
+          ? maxOversPerBowler * (workingMatch.config.ballsPerOver ?? 6)
+          : null;
+      const currentBowlerBalls =
+        activeInnings.bowlingStats[activeInnings.currentBowlerId].legalBalls;
+      if (
+        maxBallsPerBowler !== null &&
+        activeInnings.currentOverLegalBalls === 0 &&
+        currentBowlerBalls >= maxBallsPerBowler
+      ) {
+        transitionToPaused(
+          PAUSE_REASON.MISSING_BOWLER,
+          new Error(
+            `Current bowler "${activeInnings.currentBowlerId}" has reached the maximum over limit (${maxOversPerBowler}).`
+          )
+        );
+        return;
+      }
+
       const generatorOptions = { seq: nextSeq };
       if (random !== undefined) {
         generatorOptions.random = random;
@@ -330,62 +745,132 @@ export function createSimulatorWorker(initialMatch, options = {}) {
       const deliveryInput = generateDeliveryInput(workingMatch, generatorOptions);
       const deliveryResult = recordDelivery(workingMatch, deliveryInput);
 
-      // Commit latest match state and sequence before invoking callbacks so a
-      // callback failure can never corrupt state or replay the same delivery.
-      currentMatch = deliveryResult.match;
-      nextSeq += 1;
+      if (validatedPersistence) {
+        const matchId = validatedPersistence.matchId ?? workingMatch.state.matchId;
+        const expectedVersion = snapshotVersion;
+        const expectedSeq = deliveryResult.event.seq;
+        const deliveryId = buildDeliveryId({
+          matchId,
+          seq: expectedSeq,
+          deliveryInput,
+          deliveryResult,
+        });
 
-      safeInvoke(
-        onDelivery,
-        {
-          match: currentMatch,
-          result: deliveryResult,
-          event: deliveryResult.event,
-        },
-        onError
-      );
+        deferredCommit = true;
+        pendingCommit = {
+          token,
+          deliveryId,
+          matchId,
+          seq: expectedSeq,
+          expectedVersion,
+        };
 
-      // If a callback stopped or paused the worker, honor it without overwriting status.
-      if (status !== WORKER_STATUS.RUNNING || token !== runToken) {
-        return;
-      }
+        let persistPromise;
+        try {
+          persistPromise = validatedPersistence.repository.commitDelivery({
+            matchId,
+            deliveryId,
+            expectedVersion,
+            match: cloneMatchSnapshot(deliveryResult.match),
+            deliveryResult: cloneDeliveryResult(deliveryResult),
+            deliveryInput: { ...deliveryInput },
+          });
+        } catch (syncError) {
+          pendingCommit = null;
+          deferredCommit = false;
+          if (isAmbiguousCommitError(syncError)) {
+            ambiguousCommit = {
+              deliveryId,
+              matchId,
+              seq: expectedSeq,
+              expectedVersion,
+              error: syncError,
+            };
+          }
+          if (status === WORKER_STATUS.RUNNING && token === runToken) {
+            transitionToPaused(PAUSE_REASON.ERROR, syncError, "persistence");
+          } else {
+            lastError = syncError;
+          }
+          return;
+        }
 
-      if (deliveryResult.matchCompleted) {
-        transitionToStopped(PAUSE_REASON.MATCH_COMPLETED);
-        safeInvoke(
-          onMatchComplete,
-          {
-            match: currentMatch,
-            result: currentMatch.state.result,
-            lastDelivery: deliveryResult,
+        Promise.resolve(persistPromise).then(
+          (commitResult) => {
+            const validationError = validateCommitResult(commitResult, {
+              matchId,
+              expectedVersion,
+              expectedSeq,
+              deliveryId,
+            });
+
+            pendingCommit = null;
+
+            if (validationError) {
+              // Resolved with invalid payload: DB outcome is ambiguous; do not advance or blindly retry.
+              ambiguousCommit = {
+                deliveryId,
+                matchId,
+                seq: expectedSeq,
+                expectedVersion,
+                error: validationError,
+              };
+              lastError = validationError;
+              isProcessing = false;
+              if (status === WORKER_STATUS.RUNNING && token === runToken) {
+                transitionToPaused(PAUSE_REASON.ERROR, validationError, "persistence");
+              }
+              return;
+            }
+
+            // Reconcile the verified committed delivery even if stop() was called while in-flight,
+            // so a committed delivery is never discarded or replayed on restart.
+            snapshotVersion = commitResult.version;
+
+            if (status !== WORKER_STATUS.RUNNING || token !== runToken) {
+              currentMatch = deliveryResult.match;
+              lastSeq = expectedSeq;
+              nextSeq = expectedSeq + 1;
+              isProcessing = false;
+              return;
+            }
+
+            const continueLoop = finalizeTick(token, deliveryResult);
+            isProcessing = false;
+            if (continueLoop && status === WORKER_STATUS.RUNNING && token === runToken) {
+              scheduleNextTick(token);
+            }
           },
-          onError
+          (error) => {
+            pendingCommit = null;
+            if (isAmbiguousCommitError(error)) {
+              ambiguousCommit = {
+                deliveryId,
+                matchId,
+                seq: expectedSeq,
+                expectedVersion,
+                error,
+              };
+            }
+            lastError = error;
+            isProcessing = false;
+            if (status === WORKER_STATUS.RUNNING && token === runToken) {
+              transitionToPaused(PAUSE_REASON.ERROR, error, "persistence");
+            }
+          }
         );
         return;
       }
 
-      if (deliveryResult.inningsCompleted) {
-        transitionToPaused(PAUSE_REASON.INNINGS_COMPLETED);
-        safeInvoke(
-          onInningsComplete,
-          {
-            match: currentMatch,
-            inningsNumber: deliveryResult.event.inningsNumber,
-            reason: deliveryResult.inningsEndReason,
-            lastDelivery: deliveryResult,
-          },
-          onError
-        );
-        return;
-      }
-
-      shouldScheduleNext = true;
+      shouldScheduleNext = finalizeTick(token, deliveryResult);
     } catch (error) {
       if (status === WORKER_STATUS.RUNNING && token === runToken) {
         transitionToPaused(PAUSE_REASON.ERROR, error);
       }
     } finally {
-      isProcessing = false;
+      if (!deferredCommit) {
+        isProcessing = false;
+      }
     }
 
     if (shouldScheduleNext && status === WORKER_STATUS.RUNNING && token === runToken) {
@@ -398,13 +883,63 @@ export function createSimulatorWorker(initialMatch, options = {}) {
       return false;
     }
 
-    if (currentMatch?.state?.status === MATCH_STATUS.COMPLETED) {
-      transitionToStopped(PAUSE_REASON.MATCH_COMPLETED);
-      safeInvoke(
-        onMatchComplete,
-        { match: currentMatch, result: currentMatch.state.result },
-        onError
+    if (pendingCommit !== null || isProcessing) {
+      const error = new Error(
+        "Cannot restart worker while an in-flight delivery commit is still pending reconciliation."
       );
+      lastError = error;
+      safeInvoke(
+        onError,
+        {
+          error,
+          source: "lifecycle",
+          reason: "PENDING_COMMIT",
+          match: cloneMatchSnapshot(currentMatch),
+        },
+        onError,
+        true
+      );
+      return false;
+    }
+
+    if (ambiguousCommit !== null) {
+      const error = new Error(
+        `Cannot restart worker while delivery "${ambiguousCommit.deliveryId}" (seq ${ambiguousCommit.seq}) has an ambiguous commit outcome.`
+      );
+      lastError = error;
+      safeInvoke(
+        onError,
+        {
+          error,
+          source: "persistence",
+          reason: "AMBIGUOUS_COMMIT",
+          match: cloneMatchSnapshot(currentMatch),
+        },
+        onError,
+        true
+      );
+      return false;
+    }
+
+    if (currentMatch?.state?.status === MATCH_STATUS.COMPLETED) {
+      if (status !== WORKER_STATUS.STOPPED || pauseReason !== PAUSE_REASON.MATCH_COMPLETED) {
+        const shouldNotifyStop = status !== WORKER_STATUS.STOPPED;
+        runToken += 1;
+        status = WORKER_STATUS.STOPPED;
+        pauseReason = PAUSE_REASON.MATCH_COMPLETED;
+        clearPendingTimer();
+        if (shouldNotifyStop) {
+          safeInvoke(
+            onStop,
+            { reason: PAUSE_REASON.MATCH_COMPLETED, match: cloneMatchSnapshot(currentMatch) },
+            onError
+          );
+        }
+      }
+      notifyMatchComplete({
+        match: cloneMatchSnapshot(currentMatch),
+        result: cloneResult(currentMatch.state.result),
+      });
       return false;
     }
 
@@ -435,9 +970,24 @@ export function createSimulatorWorker(initialMatch, options = {}) {
     isRunning: () => status === WORKER_STATUS.RUNNING,
     isPaused: () => status === WORKER_STATUS.PAUSED,
     isProcessing: () => isProcessing,
+    hasPendingCommit: () => pendingCommit !== null,
+    getPendingCommit: () =>
+      pendingCommit
+        ? Object.freeze({
+            deliveryId: pendingCommit.deliveryId,
+            matchId: pendingCommit.matchId,
+            seq: pendingCommit.seq,
+            expectedVersion: pendingCommit.expectedVersion,
+          })
+        : null,
+    hasAmbiguousCommit: () => ambiguousCommit !== null,
+    getAmbiguousCommit: () =>
+      ambiguousCommit ? Object.freeze({ ...ambiguousCommit }) : null,
     getPauseReason: () => pauseReason,
     getLastError: () => lastError,
-    getMatchState: () => currentMatch,
+    getMatchState: () => cloneMatchSnapshot(currentMatch),
     getNextSeq: () => nextSeq,
+    getLastSeq: () => lastSeq,
+    getSnapshotVersion: () => snapshotVersion,
   };
 }

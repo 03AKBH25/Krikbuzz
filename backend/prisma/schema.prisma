@@ -62,21 +62,47 @@ model User {
   chatMessages ChatMessage[]
 }
 
-// Match uses a caller-supplied string ID (no UUID default) so required
-// literal identifiers like "demo" are supported directly.
+// Match uses a caller-supplied string ID (no UUID default) so each match
+// instance / demo generation has a unique persistent identity (e.g. "demo-gen-1")
+// while logicalId preserves the stable public identifier (e.g. "demo").
 model Match {
-  id           String        @id @db.VarChar(64)
-  teamA        String        @db.VarChar(100)
-  teamB        String        @db.VarChar(100)
-  status       MatchStatus   @default(UPCOMING)
-  format       String        @db.VarChar(20)
-  createdAt    DateTime      @default(now())
-  updatedAt    DateTime      @updatedAt
+  id            String         @id @db.VarChar(64)
+  logicalId     String?        @db.VarChar(64)
+  generation    Int            @default(1)
+  teamA         String         @db.VarChar(100)
+  teamB         String         @db.VarChar(100)
+  status        MatchStatus    @default(UPCOMING)
+  format        String         @db.VarChar(20)
+  resultOutcome String?        @db.VarChar(32)
+  winnerTeamId  String?        @db.VarChar(64)
+  completedAt   DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
 
-  innings      Innings[]
-  deliveries   Delivery[]
-  predictions  Prediction[]
-  chatMessages ChatMessage[]
+  snapshot      MatchSnapshot?
+  innings       Innings[]
+  deliveries    Delivery[]
+  predictions   Prediction[]
+  chatMessages  ChatMessage[]
+
+  @@unique([logicalId, generation])
+  @@index([logicalId, status])
+}
+
+// Complete JSON-serializable runtime engine state (1-to-1 with Match) for
+// durable persistence and future crash recovery (Stage 5B).
+model MatchSnapshot {
+  id            String   @id @default(uuid()) @db.VarChar(36)
+  matchId       String   @unique @db.VarChar(64)
+  schemaVersion Int      @default(1)
+  // Optimistic concurrency counter incremented on every committed state update.
+  version       Int      @default(0)
+  lastSeq       Int      @default(0)
+  snapshot      Json
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  match         Match    @relation(fields: [matchId], references: [id], onDelete: Restrict)
 }
 
 model Innings {
@@ -86,7 +112,12 @@ model Innings {
   battingTeam   String        @db.VarChar(100)
   bowlingTeam   String        @db.VarChar(100)
   status        InningsStatus @default(PENDING)
+  score         Int           @default(0)
+  wickets       Int           @default(0)
+  legalBalls    Int           @default(0)
+  target        Int?
   createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @default(now()) @updatedAt
 
   // Restrict prevents accidental deletion of match history.
   match         Match         @relation(fields: [matchId], references: [id], onDelete: Restrict)
@@ -97,30 +128,35 @@ model Innings {
 }
 
 model Delivery {
-  id            String      @id @default(uuid()) @db.VarChar(36)
-  matchId       String      @db.VarChar(64)
-  inningsId     String      @db.VarChar(36)
-  seq           Int
-  overNumber    Int
-  ballNumber    Int
-  batter        String      @db.VarChar(120)
-  bowler        String      @db.VarChar(120)
-  batterRuns    Int
-  extras        Int         @default(0)
+  id                String      @id @default(uuid()) @db.VarChar(36)
+  matchId           String      @db.VarChar(64)
+  inningsId         String      @db.VarChar(36)
+  seq               Int
+  overNumber        Int
+  ballNumber        Int
+  batter            String      @db.VarChar(120)
+  bowler            String      @db.VarChar(120)
+  batterRuns        Int
+  extras            Int         @default(0)
   // Stored separately from batterRuns for fast totals and replay queries.
-  totalRuns     Int
-  isLegal       Boolean     @default(true)
-  isWicket      Boolean     @default(false)
-  extrasType    String?     @db.VarChar(32)
-  dismissalType String?     @db.VarChar(32)
-  createdAt     DateTime    @default(now())
+  totalRuns         Int
+  completedRuns     Int         @default(0)
+  isLegal           Boolean     @default(true)
+  isWicket          Boolean     @default(false)
+  extrasType        String?     @db.VarChar(32)
+  dismissalType     String?     @db.VarChar(32)
+  dismissedPlayerId String?     @db.VarChar(64)
+  incomingBatterId  String?     @db.VarChar(64)
+  battersCrossed    Boolean     @default(false)
+  occurredAt        DateTime?
+  createdAt         DateTime    @default(now())
 
   // Restrict preserves append-only ball-by-ball match history.
-  match         Match       @relation(fields: [matchId], references: [id], onDelete: Restrict)
-  innings       Innings     @relation(fields: [inningsId], references: [id], onDelete: Restrict)
-  commentary    Commentary?
+  match             Match       @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  innings           Innings     @relation(fields: [inningsId], references: [id], onDelete: Restrict)
+  commentary        Commentary?
 
-  // Enforces unique sequence per match and indexes (matchId, seq) lookups.
+  // Enforces unique sequence per match instance and indexes (matchId, seq) lookups.
   @@unique([matchId, seq])
   // Supports retrieving an innings' deliveries in over/ball order.
   @@index([inningsId, overNumber, ballNumber])

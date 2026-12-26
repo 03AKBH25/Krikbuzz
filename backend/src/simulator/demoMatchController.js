@@ -1,5 +1,9 @@
 import { createMatch } from "../engine/index.js";
-import { createMatchOrchestrator } from "./matchOrchestrator.js";
+import { RECOVERY_OUTCOME, createRecoveryService } from "../persistence/index.js";
+import {
+  ORCHESTRATOR_STATUS,
+  createMatchOrchestrator,
+} from "./matchOrchestrator.js";
 
 export const DEMO_MATCH_ID = "demo";
 export const DEFAULT_RECYCLE_DELAY_MS = 10000;
@@ -97,6 +101,8 @@ export function createDemoMatchController(options = {}) {
     dismissalProbabilities = undefined,
     getTimestamp = undefined,
     scheduler = undefined,
+    persistence = undefined,
+    recoveryService = undefined,
     matchFactory = defaultDemoMatchFactory,
     orchestratorFactory = createMatchOrchestrator,
     onMatchCreated = undefined,
@@ -141,6 +147,7 @@ export function createDemoMatchController(options = {}) {
   let recycleTimer = null;
   let controllerToken = 0;
   let lastError = null;
+  let isRecovering = false;
 
   function clearRecycleTimer() {
     if (recycleTimer !== null) {
@@ -157,37 +164,10 @@ export function createDemoMatchController(options = {}) {
     }
   }
 
-  function launchNextDemoMatch(token) {
-    if (token !== controllerToken) {
-      return;
-    }
-
-    clearRecycleTimer();
-    stopActiveOrchestrator();
-
-    generation += 1;
-    const instanceGeneration = generation;
-    const instanceId = `${DEMO_MATCH_ID}-gen-${instanceGeneration}`;
-    currentInstanceId = instanceId;
-
-    let freshMatch;
-    try {
-      freshMatch = matchFactory({
-        matchId: DEMO_MATCH_ID,
-        instanceId,
-        generation: instanceGeneration,
-        matchConfig,
-      });
-    } catch (error) {
-      lastError = error;
-      status = CONTROLLER_STATUS.STOPPED;
-      safeInvoke(onError, { error, source: "matchFactory", instanceId }, onError, true);
-      return;
-    }
-
+  function buildOrchestratorOptions(token, instanceId, instanceGeneration, initialSeq = 1) {
     const orchestratorOptions = {
       instanceId,
-      initialSeq: 1,
+      initialSeq,
       scheduler: { setTimeout: scheduleFn, clearTimeout: cancelFn },
       onDelivery: (payload) => {
         if (token !== controllerToken || currentInstanceId !== instanceId) {
@@ -267,24 +247,110 @@ export function createDemoMatchController(options = {}) {
       orchestratorOptions.getTimestamp = getTimestamp;
     }
 
-    const orchestrator = orchestratorFactory(freshMatch, orchestratorOptions);
-    activeOrchestrator = orchestrator;
-    status = CONTROLLER_STATUS.RUNNING;
+    return orchestratorOptions;
+  }
 
-    safeInvoke(
-      onMatchCreated,
-      {
+  function launchNextDemoMatch(token) {
+    if (token !== controllerToken) {
+      return;
+    }
+
+    clearRecycleTimer();
+    stopActiveOrchestrator();
+
+    generation += 1;
+    const instanceGeneration = generation;
+    const instanceId = `${DEMO_MATCH_ID}-gen-${instanceGeneration}`;
+    currentInstanceId = instanceId;
+    lastError = null;
+
+    let freshMatch;
+    try {
+      freshMatch = matchFactory({
         matchId: DEMO_MATCH_ID,
         instanceId,
         generation: instanceGeneration,
-        match: freshMatch,
-      },
-      onError
+        matchConfig,
+      });
+    } catch (error) {
+      lastError = error;
+      status = CONTROLLER_STATUS.STOPPED;
+      safeInvoke(onError, { error, source: "matchFactory", instanceId }, onError, true);
+      return;
+    }
+
+    const orchestratorOptions = buildOrchestratorOptions(
+      token,
+      instanceId,
+      instanceGeneration,
+      1
     );
 
-    if (token === controllerToken && activeOrchestrator === orchestrator) {
-      orchestrator.start();
+    const startOrchestrator = (initialVersion = 0) => {
+      if (token !== controllerToken || currentInstanceId !== instanceId) {
+        return;
+      }
+
+      if (persistence?.repository) {
+        orchestratorOptions.persistence = {
+          repository: persistence.repository,
+          matchId: instanceId,
+          initialVersion,
+        };
+      }
+
+      const orchestrator = orchestratorFactory(freshMatch, orchestratorOptions);
+      activeOrchestrator = orchestrator;
+      status = CONTROLLER_STATUS.RUNNING;
+
+      safeInvoke(
+        onMatchCreated,
+        {
+          matchId: DEMO_MATCH_ID,
+          instanceId,
+          generation: instanceGeneration,
+          match: freshMatch,
+        },
+        onError
+      );
+
+      if (token === controllerToken && activeOrchestrator === orchestrator) {
+        orchestrator.start();
+      }
+    };
+
+    if (
+      persistence?.repository &&
+      typeof persistence.repository.createNextGeneration === "function"
+    ) {
+      Promise.resolve(
+        persistence.repository.createNextGeneration({
+          logicalId: DEMO_MATCH_ID,
+          matchId: instanceId,
+          generation: instanceGeneration,
+          match: freshMatch,
+        })
+      )
+        .then((persisted) => {
+          startOrchestrator(persisted?.version ?? 0);
+        })
+        .catch((error) => {
+          if (token !== controllerToken || currentInstanceId !== instanceId) {
+            return;
+          }
+          lastError = error;
+          status = CONTROLLER_STATUS.STOPPED;
+          safeInvoke(
+            onError,
+            { error, source: "persistence", instanceId, generation: instanceGeneration },
+            onError,
+            true
+          );
+        });
+      return;
     }
+
+    startOrchestrator(0);
   }
 
   function handleDemoMatchComplete(token, instanceId, instanceGeneration, payload) {
@@ -338,10 +404,193 @@ export function createDemoMatchController(options = {}) {
     }, recycleDelayMs);
   }
 
+  function resolveRecoveryService() {
+    if (recoveryService) {
+      return recoveryService;
+    }
+    if (persistence?.repository) {
+      return createRecoveryService(persistence.repository);
+    }
+    return null;
+  }
+
+  async function recoverAndStart() {
+    if (
+      status === CONTROLLER_STATUS.RUNNING ||
+      status === CONTROLLER_STATUS.RECYCLING ||
+      isRecovering
+    ) {
+      return {
+        started: false,
+        outcome: "ALREADY_ACTIVE",
+        instanceId: currentInstanceId,
+        generation,
+      };
+    }
+
+    const activeRecoveryService = resolveRecoveryService();
+    if (!activeRecoveryService) {
+      const error = new Error(
+        "Recovery requires either recoveryService or persistence.repository."
+      );
+      lastError = error;
+      status = CONTROLLER_STATUS.STOPPED;
+      safeInvoke(onError, { error, source: "recovery", instanceId: null }, onError, true);
+      return { started: false, outcome: "ERROR", error };
+    }
+
+    clearRecycleTimer();
+    stopActiveOrchestrator();
+    controllerToken += 1;
+    const token = controllerToken;
+    lastError = null;
+    isRecovering = true;
+
+    try {
+      const recovered = await activeRecoveryService.recoverMatch({
+        logicalId: DEMO_MATCH_ID,
+      });
+
+      if (token !== controllerToken) {
+        return {
+          started: false,
+          outcome: "CANCELLED",
+          instanceId: currentInstanceId,
+          generation,
+        };
+      }
+
+      if (recovered.outcome === RECOVERY_OUTCOME.NO_MATCH) {
+        generation = 0;
+        currentInstanceId = null;
+        launchNextDemoMatch(token);
+        return {
+          started: true,
+          outcome: recovered.outcome,
+          matchId: DEMO_MATCH_ID,
+          instanceId: currentInstanceId,
+          generation,
+        };
+      }
+
+      if (recovered.outcome === RECOVERY_OUTCOME.UNRECOVERABLE_ABANDONED) {
+        generation = recovered.generation;
+        currentInstanceId = recovered.matchId;
+        const error = new Error(
+          `Latest demo match "${recovered.matchId}" is ABANDONED and cannot be resumed automatically.`
+        );
+        lastError = error;
+        status = CONTROLLER_STATUS.STOPPED;
+        safeInvoke(
+          onError,
+          { error, source: "recovery", instanceId: recovered.matchId, generation: recovered.generation },
+          onError,
+          true
+        );
+        return {
+          started: false,
+          outcome: recovered.outcome,
+          matchId: DEMO_MATCH_ID,
+          instanceId: recovered.matchId,
+          generation: recovered.generation,
+          error,
+        };
+      }
+
+      if (recovered.outcome === RECOVERY_OUTCOME.RECOVERED_COMPLETED) {
+        generation = recovered.generation;
+        currentInstanceId = recovered.matchId;
+        completedCount += 1;
+        status = CONTROLLER_STATUS.RECYCLING;
+
+        safeInvoke(
+          onRecycleScheduled,
+          {
+            matchId: DEMO_MATCH_ID,
+            previousInstanceId: recovered.matchId,
+            delayMs: recycleDelayMs,
+            generation: recovered.generation,
+          },
+          onError
+        );
+
+        if (token === controllerToken && status === CONTROLLER_STATUS.RECYCLING) {
+          recycleTimer = scheduleFn(() => {
+            recycleTimer = null;
+            launchNextDemoMatch(token);
+          }, recycleDelayMs);
+        }
+
+        return {
+          started: false,
+          outcome: recovered.outcome,
+          matchId: DEMO_MATCH_ID,
+          instanceId: recovered.matchId,
+          generation: recovered.generation,
+          result: recovered.match.state.result,
+        };
+      }
+
+      // RECOVERED_ACTIVE or RECOVERED_INNINGS_BREAK
+      generation = recovered.generation;
+      currentInstanceId = recovered.matchId;
+
+      const orchestratorOptions = buildOrchestratorOptions(
+        token,
+        recovered.matchId,
+        recovered.generation,
+        recovered.nextSeq
+      );
+
+      if (persistence?.repository) {
+        orchestratorOptions.persistence = {
+          repository: persistence.repository,
+          matchId: recovered.matchId,
+          initialVersion: recovered.version,
+        };
+      }
+
+      const orchestrator = orchestratorFactory(recovered.match, orchestratorOptions);
+      activeOrchestrator = orchestrator;
+      status = CONTROLLER_STATUS.RUNNING;
+
+      if (token === controllerToken && activeOrchestrator === orchestrator) {
+        orchestrator.start();
+      }
+
+      return {
+        started: true,
+        outcome: recovered.outcome,
+        resumeAction: recovered.resumeAction,
+        matchId: DEMO_MATCH_ID,
+        instanceId: recovered.matchId,
+        generation: recovered.generation,
+        version: recovered.version,
+        lastSeq: recovered.lastSeq,
+        nextSeq: recovered.nextSeq,
+      };
+    } catch (error) {
+      if (token === controllerToken) {
+        lastError = error;
+        status = CONTROLLER_STATUS.STOPPED;
+        safeInvoke(
+          onError,
+          { error, source: "recovery", instanceId: currentInstanceId, generation },
+          onError,
+          true
+        );
+      }
+      return { started: false, outcome: "ERROR", error };
+    } finally {
+      isRecovering = false;
+    }
+  }
+
   function start() {
     if (
       status === CONTROLLER_STATUS.RUNNING ||
-      status === CONTROLLER_STATUS.RECYCLING
+      status === CONTROLLER_STATUS.RECYCLING ||
+      isRecovering
     ) {
       return false;
     }
@@ -356,7 +605,7 @@ export function createDemoMatchController(options = {}) {
   }
 
   function stop() {
-    if (status === CONTROLLER_STATUS.STOPPED) {
+    if (status === CONTROLLER_STATUS.STOPPED && !isRecovering) {
       return false;
     }
 
@@ -375,10 +624,12 @@ export function createDemoMatchController(options = {}) {
 
   return {
     start,
+    recoverAndStart,
     stop,
     getStatus: () => status,
     isRunning: () => status === CONTROLLER_STATUS.RUNNING,
     isRecycling: () => status === CONTROLLER_STATUS.RECYCLING,
+    isRecovering: () => isRecovering,
     getPublicMatchId: () => DEMO_MATCH_ID,
     getCurrentInstanceId: () => currentInstanceId,
     getGeneration: () => generation,
@@ -386,6 +637,30 @@ export function createDemoMatchController(options = {}) {
     getActiveOrchestratorCount: () => (activeOrchestrator ? 1 : 0),
     getMatchState: () => activeOrchestrator?.getMatchState() ?? null,
     getMatchSummary: () => activeOrchestrator?.getMatchSummary() ?? null,
+    getOrchestratorStatus: () => activeOrchestrator?.getStatus?.() ?? null,
+    getWorkerStatus: () => activeOrchestrator?.getWorkerStatus?.() ?? null,
+    getLastSeq: () => activeOrchestrator?.getLastSeq?.() ?? null,
+    getStatusSnapshot: () => {
+      const summary = activeOrchestrator?.getMatchSummary?.() ?? null;
+      return Object.freeze({
+        matchId: DEMO_MATCH_ID,
+        generation,
+        instanceId: currentInstanceId,
+        controllerStatus: status,
+        orchestratorStatus: activeOrchestrator?.getStatus?.() ?? null,
+        workerStatus: activeOrchestrator?.getWorkerStatus?.() ?? null,
+        currentInningsNumber: summary?.currentInningsNumber ?? null,
+        lastSeq: activeOrchestrator?.getLastSeq?.() ?? null,
+        score: summary?.currentInnings?.score ?? null,
+        wickets: summary?.currentInnings?.wickets ?? null,
+        legalBalls: summary?.currentInnings?.legalBalls ?? null,
+        completedCount,
+        isAwaitingInningsBreak:
+          activeOrchestrator?.getStatus?.() === ORCHESTRATOR_STATUS.INNINGS_BREAK,
+        isRecycling: status === CONTROLLER_STATUS.RECYCLING,
+        lastError,
+      });
+    },
     getLastError: () => lastError,
   };
 }

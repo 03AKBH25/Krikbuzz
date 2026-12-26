@@ -38,11 +38,18 @@ export function createMatchConfig(overrides = {}) {
   assertPositiveInteger(ballsPerOver, "ballsPerOver");
   assertPositiveInteger(inningsPerMatch, "inningsPerMatch");
 
-  return Object.freeze({
+  const config = {
     format: normalizedFormat,
     oversPerInnings,
     maxWickets,
     ballsPerOver,
     inningsPerMatch,
-  });
+  };
+
+  if (overrides.maxOversPerBowler !== undefined) {
+    assertPositiveInteger(overrides.maxOversPerBowler, "maxOversPerBowler");
+    config.maxOversPerBowler = overrides.maxOversPerBowler;
+  }
+
+  return Object.freeze(config);
 }
