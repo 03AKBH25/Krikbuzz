@@ -154,7 +154,7 @@ export function createMatchSnapshotService({ matchRepository }) {
       typeof matchRepository.getLatestDelivery === "function"
     ) {
       try {
-        const deliveryRow = await matchRepository.getLatestDelivery(record.id, record.snapshot.lastSeq);
+        const deliveryRow = await matchRepository.getLatestDelivery(record.id);
         if (deliveryRow) {
           latestDelivery = {
             seq: deliveryRow.seq,
@@ -215,29 +215,28 @@ export function createMatchSnapshotService({ matchRepository }) {
       },
       currentInnings: currentInnings
         ? {
-            inningsNumber: currentInnings.inningsNumber,
-            status: currentInnings.status,
-            battingTeam: battingTeam
-              ? { id: battingTeam.id, name: battingTeam.name, shortName: battingTeam.shortName ?? null }
-              : { id: currentInnings.battingTeamId, name: currentInnings.battingTeamId, shortName: null },
-            bowlingTeam: bowlingTeam
-              ? { id: bowlingTeam.id, name: bowlingTeam.name, shortName: bowlingTeam.shortName ?? null }
-              : { id: currentInnings.bowlingTeamId, name: currentInnings.bowlingTeamId, shortName: null },
-            score: currentInnings.score,
-            wickets: currentInnings.wickets,
-            legalBalls: currentInnings.legalBalls,
-            overs: formatOvers(currentInnings.legalBalls, ballsPerOver),
-            currentOver: currentInnings.currentOver,
-            currentOverLegalBalls: currentInnings.currentOverLegalBalls,
-            target: currentInnings.target ?? null,
-            striker: findPlayer(battingTeam, currentInnings.strikerId),
-            nonStriker: findPlayer(battingTeam, currentInnings.nonStrikerId),
-            currentBowler: findPlayer(bowlingTeam, currentInnings.currentBowlerId),
-            extras: currentInnings.extras ? { ...currentInnings.extras } : null,
-          }
+          inningsNumber: currentInnings.inningsNumber,
+          status: currentInnings.status,
+          battingTeam: battingTeam
+            ? { id: battingTeam.id, name: battingTeam.name, shortName: battingTeam.shortName ?? null }
+            : { id: currentInnings.battingTeamId, name: currentInnings.battingTeamId, shortName: null },
+          bowlingTeam: bowlingTeam
+            ? { id: bowlingTeam.id, name: bowlingTeam.name, shortName: bowlingTeam.shortName ?? null }
+            : { id: currentInnings.bowlingTeamId, name: currentInnings.bowlingTeamId, shortName: null },
+          score: currentInnings.score,
+          wickets: currentInnings.wickets,
+          legalBalls: currentInnings.legalBalls,
+          overs: formatOvers(currentInnings.legalBalls, ballsPerOver),
+          currentOver: currentInnings.currentOver,
+          currentOverLegalBalls: currentInnings.currentOverLegalBalls,
+          target: currentInnings.target ?? null,
+          striker: findPlayer(battingTeam, currentInnings.strikerId),
+          nonStriker: findPlayer(battingTeam, currentInnings.nonStrikerId),
+          currentBowler: findPlayer(bowlingTeam, currentInnings.currentBowlerId),
+          extras: currentInnings.extras ? { ...currentInnings.extras } : null,
+        }
         : null,
       latestDelivery,
-      matchState: migrated.match,
     };
   }
 

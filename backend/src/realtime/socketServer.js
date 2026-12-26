@@ -1,5 +1,5 @@
 import { Server } from "socket.io";
-import { CLIENT_EVENTS, SERVER_EVENTS, SOCKET_ERROR_CODES, getMatchRoomName } from "./socketEvents.js";
+import { CLIENT_EVENTS, SERVER_EVENTS, SOCKET_ERROR_CODES, getMatchRoomName, getMatchChatRoomName } from "./socketEvents.js";
 import { SocketContractError, createMatchSnapshotService, validateMatchIdInput } from "./matchSnapshotService.js";
 import { createDeliveryReplayService, validateReplayCursor } from "./deliveryReplayService.js";
 
@@ -18,6 +18,8 @@ export function createSocketServer(httpServer, options = {}) {
     replayService = createDeliveryReplayService({ matchRepository }),
     logger = console,
     socketAdapter = undefined,
+    authService = undefined,
+    chatService = undefined,
     maxConnections = Number(process.env.SOCKET_MAX_CONNECTIONS) || 2000,
     maxSubscriptionsPerSocket = Number(process.env.SOCKET_MAX_SUBSCRIPTIONS) || 8,
     maxPendingEventsPerSocket = Number(process.env.SOCKET_MAX_PENDING_EVENTS) || 256,
@@ -27,8 +29,18 @@ export function createSocketServer(httpServer, options = {}) {
     if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer.`);
   }
   const io = new Server(httpServer, {
-    cors: { origin: corsOrigin, methods: ["GET", "POST"] },
-    transports: ["websocket", "polling"],
+    cors: { origin: corsOrigin, methods: ["GET", "POST"], credentials: true },
+    // Browser WebSocket handshakes are not protected by CORS checks. Validate
+    // an Origin when the browser supplies one; origin-less native clients are
+    // still allowed to connect to the public spectator stream.
+    allowRequest: (request, callback) => {
+      const requestOrigin = request.headers.origin;
+      callback(null, !requestOrigin || requestOrigin === corsOrigin);
+    },
+    // CVE-2026-160211 affects the currently published Engine.IO 6.6.13
+    // WebSocket upgrade path. Keep real-time delivery on long polling until
+    // Socket.IO publishes and we can install a patched 6.x Engine.IO release.
+    transports: ["polling"],
   });
   // Adapter selection stays at the transport boundary for future shared rooms.
   if (socketAdapter) io.adapter(socketAdapter);
@@ -46,6 +58,17 @@ export function createSocketServer(httpServer, options = {}) {
     }
     next();
   });
+  if (authService) {
+    io.use(async (socket, next) => {
+      try {
+        socket.data.user = await authService.authenticateRequest({ headers: socket.handshake.headers });
+      } catch (error) {
+        logger.error("Socket session lookup failed", error);
+        socket.data.user = null;
+      }
+      next();
+    });
+  }
 
   function deliver(socket, stream, event) {
     if (event.seq <= stream.lastSeq) return;
@@ -104,10 +127,20 @@ export function createSocketServer(httpServer, options = {}) {
   io.on("connection", (socket) => {
     socket.data.streams = new Map();
     socket.data.subscriptions = new Map();
+    socket.data.chatSubscriptions = new Map();
     metrics.connectionsAccepted += 1;
     // Serialize join and leave requests for this socket.
     let operations = Promise.resolve();
     let pendingOperations = 0;
+    async function requireCurrentSocketUser() {
+      const user = authService
+        ? await authService.authenticateRequest({ headers: socket.handshake.headers })
+        : null;
+      socket.data.user = user;
+      if (!user) throw new SocketContractError("UNAUTHENTICATED", "Sign in to use match chat.");
+      return user;
+    }
+
     function enqueue(operation, ack) {
       if (pendingOperations >= maxPendingOperationsPerSocket) {
         reportError(socket, ack, new SocketContractError("OPERATION_LIMIT", "Too many pending socket operations."));
@@ -224,10 +257,48 @@ export function createSocketServer(httpServer, options = {}) {
       socket.emit(SERVER_EVENTS.MATCH_LEFT, left);
       sendAck(ack, left);
     }, ack));
+    if (chatService) {
+      socket.on(CLIENT_EVENTS.MATCH_CHAT_JOIN, (payload, ack) => enqueue(async () => {
+        await requireCurrentSocketUser();
+        const validation = validateMatchIdInput(payload);
+        if (!validation.ok) throw new SocketContractError(validation.error.code, validation.error.message);
+        const record = await chatService.resolveMatch(validation.matchId);
+        const room = getMatchChatRoomName(record.id);
+        const previous = socket.data.chatSubscriptions.get(validation.matchId);
+        if (previous && previous !== record.id && ![...socket.data.chatSubscriptions.values()].includes(previous)) {
+          await socket.leave(getMatchChatRoomName(previous));
+        }
+        await socket.join(room);
+        socket.data.chatSubscriptions.set(validation.matchId, record.id);
+        const history = await chatService.getHistory(record.id, 50);
+        if (!socket.connected) return;
+        socket.emit(SERVER_EVENTS.MATCH_CHAT_HISTORY, history);
+        sendAck(ack, { success: true, instanceId: record.id });
+      }, ack));
+
+      socket.on(CLIENT_EVENTS.MATCH_CHAT_LEAVE, (payload, ack) => enqueue(async () => {
+        const validation = validateMatchIdInput(payload);
+        if (!validation.ok) throw new SocketContractError(validation.error.code, validation.error.message);
+        const instanceId = socket.data.chatSubscriptions.get(validation.matchId);
+        socket.data.chatSubscriptions.delete(validation.matchId);
+        if (instanceId && ![...socket.data.chatSubscriptions.values()].includes(instanceId)) await socket.leave(getMatchChatRoomName(instanceId));
+        sendAck(ack, { success: true });
+      }, ack));
+
+      socket.on(CLIENT_EVENTS.MATCH_CHAT_SEND, (payload, ack) => enqueue(async () => {
+        const user = await requireCurrentSocketUser();
+        const validation = validateMatchIdInput(payload);
+        if (!validation.ok) throw new SocketContractError(validation.error.code, validation.error.message);
+        const message = await chatService.createMessage({ matchId: validation.matchId, userId: user.id, text: payload?.text });
+        io.to(getMatchChatRoomName(message.instanceId)).emit(SERVER_EVENTS.MATCH_CHAT_MESSAGE, message);
+        sendAck(ack, { success: true, message });
+      }, ack));
+    }
     socket.on("error", (error) => logger.error("Socket error", error));
     socket.on("disconnect", () => {
       socket.data.streams.clear();
       socket.data.subscriptions.clear();
+      socket.data.chatSubscriptions.clear();
     });
   });
 

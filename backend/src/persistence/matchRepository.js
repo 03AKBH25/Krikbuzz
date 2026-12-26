@@ -499,12 +499,22 @@ export function createMatchRepository(prismaClient, options = {}) {
     });
   }
 
+  async function getDeliveryById(deliveryId) {
+    return prismaClient.delivery.findUnique({
+      where: { id: deliveryId },
+      include: { innings: { select: { inningsNumber: true } } },
+    });
+  }
+
   async function getDeliveryPage(matchId, { after, through, limit }) {
     return prismaClient.delivery.findMany({
       where: { matchId, seq: { gt: after, lte: through } },
       orderBy: { seq: "asc" },
       take: limit,
-      include: { innings: { select: { inningsNumber: true } } },
+      include: {
+        innings: { select: { inningsNumber: true } },
+        commentary: { select: { text: true, status: true, updatedAt: true } },
+      },
     });
   }
 
@@ -519,6 +529,7 @@ export function createMatchRepository(prismaClient, options = {}) {
     getDeliverySequenceSummary,
     getMatchDeliveries,
     getLatestDelivery,
+    getDeliveryById,
     getDeliveryPage,
   };
 }

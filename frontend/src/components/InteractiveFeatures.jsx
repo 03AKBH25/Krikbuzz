@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { askMatchApi, leaderboardApi, predictionApi } from "../lib/api.js";
+import { isCurrentMatchGeneration } from "../lib/matchGeneration.js";
 
 const TABS = [["chat", "Fan chat"], ["predictions", "Predictions"], ["leaderboard", "Leaderboard"], ["ask", "Ask the Match"]];
 
@@ -92,24 +93,46 @@ function AskMatchPanel({ matchId, snapshot }) {
   const [asking, setAsking] = useState(false);
   const [answer, setAnswer] = useState(null);
   const [error, setError] = useState(null);
+  const requestRef = useRef(null);
   useEffect(() => {
+    requestRef.current?.abort();
+    requestRef.current = null;
+    setQuestion("");
+    setAsking(false);
     setAnswer(null);
     setError(null);
+    return () => requestRef.current?.abort();
   }, [matchId, snapshot.instanceId, snapshot.generation]);
   async function submit(event) {
     event.preventDefault();
     if (!question.trim() || asking) return;
+    const controller = new AbortController();
+    requestRef.current?.abort();
+    requestRef.current = controller;
     setAsking(true); setError(null); setAnswer(null);
-    try { setAnswer(await askMatchApi.ask(matchId, question.trim())); }
-    catch (requestError) { setError(requestError.message); }
-    finally { setAsking(false); }
+    try {
+      const result = await askMatchApi.ask(matchId, question.trim(), { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (!isCurrentMatchGeneration(result, snapshot)) {
+        setError("The match changed while preparing this answer. Please ask again.");
+        return;
+      }
+      setAnswer(result);
+    } catch (requestError) {
+      if (requestError.name !== "AbortError" && !controller.signal.aborted) setError(requestError.message);
+    } finally {
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setAsking(false);
+      }
+    }
   }
   return <div className="ask-panel">
     <div className="feature-panel-heading"><div><p className="eyebrow">AI MATCH EXPLAINER</p><h3>Ask the Match</h3></div><span className="ask-mark" aria-hidden="true">?</span></div>
     <p className="ask-context">Questions use the current persisted snapshot for <strong>{snapshot.teams?.teamA?.name} vs {snapshot.teams?.teamB?.name}</strong>, generation {snapshot.generation}.</p>
     <form className="ask-form" onSubmit={submit}><label htmlFor="match-question" className="sr-only">Ask a question about this match</label><textarea id="match-question" rows="3" maxLength={600} value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Why did the required run rate change?" /><div className="ask-form-footer"><span>{question.length}/600</span><button className="feature-action" type="submit" disabled={!question.trim() || asking}>{asking ? "Thinking…" : "Ask"}</button></div></form>
     {asking && <p className="feature-loading" aria-live="polite">Checking the match context and preparing an answer…</p>}{error && <p className="feature-error" role="alert">{error}</p>}
-    {answer && answer.instanceId === snapshot.instanceId && answer.generation === snapshot.generation && <article className="ai-answer"><div><span>GENERATED ANSWER</span><span>{answer.model}</span></div><p>{answer.answer}</p><small>AI-generated analysis; the persisted scoreboard remains authoritative.</small></article>}
+    {isCurrentMatchGeneration(answer, snapshot) && <article className="ai-answer"><div><span>GENERATED ANSWER</span><span>{answer.model}</span></div><p>{answer.answer}</p><small>AI-generated analysis; the persisted scoreboard remains authoritative.</small></article>}
   </div>;
 }
 

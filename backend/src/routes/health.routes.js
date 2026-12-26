@@ -1,9 +1,21 @@
 import { Router } from "express";
 
-const router = Router();
+export function createHealthRouter(checkHealth) {
+  const router = Router();
 
-router.get("/", (req, res) => {
-  res.status(200).json({ status: "ok" });
-});
+  router.get("/", async (req, res) => {
+    try {
+      if (checkHealth) await checkHealth();
+      res.status(200).json({ status: "ok" });
+    } catch {
+      res.status(503).json({
+        status: "unavailable",
+        error: { code: "DEPENDENCY_UNAVAILABLE", message: "Backend dependencies are unavailable." },
+      });
+    }
+  });
 
-export default router;
+  return router;
+}
+
+export default createHealthRouter();

@@ -80,5 +80,5 @@ export const leaderboardApi = {
 };
 
 export const askMatchApi = {
-  ask: (matchId, question) => requestJson(`/api/matches/${encodeURIComponent(matchId)}/ask`, { method: "POST", body: { question } }),
+  ask: (matchId, question, { signal } = {}) => requestJson(`/api/matches/${encodeURIComponent(matchId)}/ask`, { method: "POST", body: { question }, signal }),
 };

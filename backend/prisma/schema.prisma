@@ -60,6 +60,20 @@ model User {
 
   predictions  Prediction[]
   chatMessages ChatMessage[]
+  sessions     Session[]
+}
+
+model Session {
+  id        String   @id @default(uuid()) @db.VarChar(36)
+  userId    String   @db.VarChar(36)
+  tokenHash String   @unique @db.Char(64)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@index([expiresAt])
 }
 
 // Match uses a caller-supplied string ID (no UUID default) so each match
@@ -172,6 +186,7 @@ model Prediction {
   overNumber Int
   bucket     PredictionBucket
   points     Int              @default(0)
+  settledAt  DateTime?
   createdAt  DateTime         @default(now())
 
   // Restrict preserves user-generated prediction records.

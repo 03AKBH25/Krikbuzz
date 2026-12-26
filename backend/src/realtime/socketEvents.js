@@ -1,6 +1,9 @@
 export const CLIENT_EVENTS = Object.freeze({
   MATCH_JOIN: "match:join",
   MATCH_LEAVE: "match:leave",
+  MATCH_CHAT_JOIN: "match:chat:join",
+  MATCH_CHAT_LEAVE: "match:chat:leave",
+  MATCH_CHAT_SEND: "match:chat:send",
 });
 
 export const SERVER_EVENTS = Object.freeze({
@@ -12,6 +15,8 @@ export const SERVER_EVENTS = Object.freeze({
   MATCH_JOINED: "match:joined",
   MATCH_LEFT: "match:left",
   MATCH_ERROR: "match:error",
+  MATCH_CHAT_HISTORY: "match:chat:history",
+  MATCH_CHAT_MESSAGE: "match:chat:message",
 });
 
 export const SOCKET_ERROR_CODES = Object.freeze({
@@ -24,4 +29,8 @@ export const SOCKET_ERROR_CODES = Object.freeze({
 
 export function getMatchRoomName(matchId) {
   return `match:${matchId}`;
+}
+
+export function getMatchChatRoomName(instanceId) {
+  return `match-chat:${instanceId}`;
 }

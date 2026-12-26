@@ -2,7 +2,7 @@ import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { io as createSocketClient } from "socket.io-client";
-import app from "../../app.js";
+import { createApp } from "../../app.js";
 import { createMatch, recordDelivery } from "../../engine/index.js";
 import { createMatchRepository } from "../../persistence/index.js";
 import {
@@ -195,16 +195,24 @@ function onceEvent(socket, eventName) {
   });
 }
 
-function connectClient(baseUrl) {
+function connectClient(baseUrl, options = {}) {
   return new Promise((resolve, reject) => {
     const client = createSocketClient(baseUrl, {
-      transports: ["websocket"],
+      transports: ["polling"],
       forceNew: true,
       reconnection: false,
+      ...options,
     });
     client.once("connect", () => resolve(client));
-    client.once("connect_error", reject);
+    client.once("connect_error", (error) => {
+      client.close();
+      reject(error);
+    });
   });
+}
+
+function emitAck(client, eventName, payload) {
+  return new Promise((resolve) => client.emit(eventName, payload, resolve));
 }
 
 const silentLogger = {
@@ -217,7 +225,7 @@ describe("Stage 6A: Socket.IO infrastructure, match rooms, and initial snapshots
   const activeServers = [];
   const activeClients = [];
 
-  async function setupTestServer({ seedDemo = true, seedSecondMatch = false } = {}) {
+  async function setupTestServer({ seedDemo = true, seedSecondMatch = false, authService, chatService } = {}) {
     const prisma = createFakePrismaForRealtime();
     const repo = createMatchRepository(prisma);
 
@@ -260,11 +268,13 @@ describe("Stage 6A: Socket.IO infrastructure, match rooms, and initial snapshots
       });
     }
 
-    const httpServer = http.createServer(app);
+    const httpServer = http.createServer(createApp({ matchRepository: repo }));
     const realtime = createSocketServer(httpServer, {
       corsOrigin: "http://localhost:5173",
       matchRepository: repo,
       logger: silentLogger,
+      authService,
+      chatService,
     });
 
     await new Promise((resolve) => {
@@ -323,6 +333,20 @@ describe("Stage 6A: Socket.IO infrastructure, match rooms, and initial snapshots
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.deepEqual(body, { status: "ok" });
+  });
+
+  it("serves the persisted REST snapshot and rejects invalid match IDs before repository access", async () => {
+    const { baseUrl } = await setupTestServer();
+    const snapshotResponse = await fetch(`${baseUrl}/api/matches/demo`);
+    assert.equal(snapshotResponse.status, 200);
+    const snapshot = await snapshotResponse.json();
+    assert.equal(snapshot.instanceId, "demo-gen-1");
+    assert.equal(snapshot.lastSeq, 1);
+    assert.equal(snapshot.currentInnings.score, 4);
+
+    const invalidResponse = await fetch(`${baseUrl}/api/matches/bad.id`);
+    assert.equal(invalidResponse.status, 400);
+    assert.equal((await invalidResponse.json()).error.code, "INVALID_MATCH_ID");
   });
 
   it("joins an existing match room, delivers initial snapshot only to the requesting socket, and supports repeated joins", async () => {
@@ -438,5 +462,59 @@ describe("Stage 6A: Socket.IO infrastructure, match rooms, and initial snapshots
     assert.equal(errPayload.error.code, SOCKET_ERROR_CODES.SNAPSHOT_UNAVAILABLE);
     assert.equal(errPayload.error.message, "Unable to retrieve match snapshot.");
     assert.equal(realtime.getRoomSocketCount("demo"), 0);
+  });
+
+  it("rejects browser transport requests from an unconfigured origin", async () => {
+    const { baseUrl } = await setupTestServer();
+    await assert.rejects(
+      connectClient(baseUrl, { extraHeaders: { Origin: "https://attacker.example" } }),
+      /websocket error|xhr poll error|connection error/i
+    );
+  });
+
+  it("keeps the vulnerable WebSocket transport disabled until Engine.IO is patched", async () => {
+    const { baseUrl } = await setupTestServer();
+    await assert.rejects(
+      connectClient(baseUrl, { transports: ["websocket"] }),
+      /websocket error|xhr poll error|connection error/i
+    );
+  });
+
+  it("rechecks the session before each chat operation so logout revokes existing sockets", async () => {
+    const activeTokens = new Set(["valid-session"]);
+    const createdMessages = [];
+    const authService = {
+      async authenticateRequest(request) {
+        const cookie = request.headers?.cookie ?? "";
+        return cookie.includes("krikbuzz_session=valid-session") && activeTokens.has("valid-session")
+          ? { id: "user-1", name: "Fan", role: "FAN" }
+          : null;
+      },
+    };
+    const chatService = {
+      async resolveMatch() { return { id: "demo-gen-1", logicalId: "demo", generation: 1 }; },
+      async getHistory() { return { matchId: "demo", instanceId: "demo-gen-1", messages: [] }; },
+      async createMessage(message) { createdMessages.push(message); return { ...message, id: "chat-1", instanceId: "demo-gen-1" }; },
+    };
+    const { baseUrl } = await setupTestServer({ authService, chatService });
+    const client = await connectClient(baseUrl, { extraHeaders: { Cookie: "krikbuzz_session=valid-session" } });
+    const spectator = await connectClient(baseUrl, { extraHeaders: { Cookie: "krikbuzz_session=valid-session" } });
+    activeClients.push(client, spectator);
+
+    const joined = await emitAck(client, CLIENT_EVENTS.MATCH_CHAT_JOIN, { matchId: "demo" });
+    const spectatorJoined = await emitAck(spectator, CLIENT_EVENTS.MATCH_CHAT_JOIN, { matchId: "demo" });
+    assert.equal(joined.success, true);
+    assert.equal(spectatorJoined.success, true);
+    const receivedMessage = onceEvent(spectator, SERVER_EVENTS.MATCH_CHAT_MESSAGE);
+    const firstSend = await emitAck(client, CLIENT_EVENTS.MATCH_CHAT_SEND, { matchId: "demo", text: "Live chat works" });
+    assert.equal(firstSend.success, true);
+    assert.equal((await receivedMessage).text, "Live chat works");
+    assert.equal(createdMessages.length, 1);
+    activeTokens.clear();
+
+    const sent = await emitAck(client, CLIENT_EVENTS.MATCH_CHAT_SEND, { matchId: "demo", text: "Still signed in?" });
+    assert.equal(sent.success, false);
+    assert.equal(sent.error.code, "UNAUTHENTICATED");
+    assert.equal(createdMessages.length, 1);
   });
 });

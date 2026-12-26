@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { PrismaMariaDb } from "@prisma/adapter-mariadb";
 import { PrismaClient } from "@prisma/client";
+import { resolveDatabaseTls } from "./databaseTls.js";
 
 const databaseUrl = process.env.DATABASE_URL;
 
@@ -12,28 +13,30 @@ if (!databaseUrl) {
 
 function buildAdapterConfig(rawUrl) {
   const url = new URL(rawUrl);
-  const sslMode = (
-    url.searchParams.get("ssl-mode") ||
-    url.searchParams.get("sslmode") ||
-    ""
-  ).toLowerCase();
-  const sslAccept = (url.searchParams.get("sslaccept") || "").toLowerCase();
+  const tls = resolveDatabaseTls(rawUrl);
 
+  const connectionLimit = process.env.DB_CONNECTION_LIMIT === undefined ? 5 : Number(process.env.DB_CONNECTION_LIMIT);
+  const connectTimeout = process.env.DB_CONNECT_TIMEOUT_MS === undefined ? 10000 : Number(process.env.DB_CONNECT_TIMEOUT_MS);
+  if (!Number.isInteger(connectionLimit) || connectionLimit < 1 || connectionLimit > 100) {
+    throw new Error("DB_CONNECTION_LIMIT must be an integer from 1 to 100.");
+  }
+  if (!Number.isInteger(connectTimeout) || connectTimeout < 1000 || connectTimeout > 120000) {
+    throw new Error("DB_CONNECT_TIMEOUT_MS must be an integer from 1000 to 120000.");
+  }
   const config = {
     host: url.hostname,
     port: url.port ? Number(url.port) : 3306,
     user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password),
     database: url.pathname.replace(/^\//, ""),
-    connectionLimit: 5,
-    connectTimeout: 10000,
+    connectionLimit,
+    connectTimeout,
   };
 
-  // Enable TLS when requested via URL params; use strict verification only when explicitly configured.
-  if (sslMode === "required" || sslMode === "require" || sslAccept) {
-    config.ssl = {
-      rejectUnauthorized: sslAccept === "strict",
-    };
+  // The explicit development flag relaxes certificate verification only;
+  // setting `ssl` still encrypts the MySQL connection.
+  if (tls.enabled) {
+    config.ssl = { rejectUnauthorized: tls.rejectUnauthorized };
   }
 
   return config;

@@ -2,7 +2,12 @@
 
 Your real-time cricket match centre.
 
-This repository currently contains **Day 1, Stage 1: Project Setup and Environment**, establishing the React + Vite frontend, Node.js + Express backend, environment configuration, and a health-check endpoint to verify frontend-backend communication.
+This repository contains the Krikbuzz match simulator: a React + Vite match
+centre, Node.js + Express API, MySQL/Prisma persistence, cricket engine and
+simulator, and polling-only Socket.IO replay. Account, prediction, chat,
+leaderboard, and Ask the Match integrations are included. See
+[`DEPLOYMENT.md`](DEPLOYMENT.md) for production configuration and current
+deployment blockers.
 
 ## Technology Stack
 

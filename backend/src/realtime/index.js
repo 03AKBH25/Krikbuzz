@@ -3,6 +3,7 @@ export {
   SERVER_EVENTS,
   SOCKET_ERROR_CODES,
   getMatchRoomName,
+  getMatchChatRoomName,
 } from "./socketEvents.js";
 export {
   SocketContractError,

@@ -45,6 +45,9 @@ export function deliveryEnvelope(record, row) {
     },
     // Older deliveries may predate per-delivery state storage.
     matchState: row.matchState ?? null,
+    commentary: row.commentary?.status === "GENERATED" && row.commentary.text
+      ? { text: row.commentary.text, updatedAt: row.commentary.updatedAt ?? null }
+      : null,
   };
 }
 
@@ -55,8 +58,13 @@ export function createDeliveryReplayService({ matchRepository }) {
       throw new SocketContractError(validation.error.code, validation.error.message);
     }
     const id = validation.matchId;
-    const record = await matchRepository.getMatchSnapshot(id)
-      ?? await matchRepository.findLatestMatchByLogicalId(id);
+    let record;
+    try {
+      record = await matchRepository.getMatchSnapshot(id)
+        ?? await matchRepository.findLatestMatchByLogicalId(id);
+    } catch (error) {
+      throw new SocketContractError("SNAPSHOT_UNAVAILABLE", "Unable to retrieve match snapshot.", { cause: error });
+    }
     if (!record?.snapshot) {
       throw new SocketContractError("MATCH_NOT_FOUND", "Requested match is unavailable.");
     }

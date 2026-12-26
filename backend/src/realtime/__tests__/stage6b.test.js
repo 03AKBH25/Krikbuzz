@@ -68,7 +68,7 @@ async function start(repository) {
   const url = "http://127.0.0.1:" + server.address().port;
   const clients = [];
   async function client() {
-    const socket = connect(url, { transports: ["websocket"], forceNew: true, reconnection: false });
+    const socket = connect(url, { transports: ["polling"], forceNew: true, reconnection: false });
     clients.push(socket);
     await new Promise((resolve, reject) => {
       socket.once("connect", resolve);
@@ -127,24 +127,33 @@ test("spectators receive ordered committed events once, including out-of-order n
   const id = store.addGeneration(1);
   const server = await start(store.repository);
   try {
-    const clients = await Promise.all([server.client(), server.client(), server.client()]);
+    const rssBefore = process.memoryUsage().rss;
+    const cpuBefore = process.cpuUsage();
+    const startedAt = performance.now();
+    const clients = await Promise.all(Array.from({ length: 12 }, () => server.client()));
+    assert.equal(server.realtime.getConnectedSocketCount(), 12);
     const received = clients.map(() => []);
     clients.forEach((socket, i) => socket.on("match:delivery", (e) => received[i].push(e)));
     await Promise.all(clients.map((socket) => join(socket, { matchId: "demo" })));
+    clients[0].disconnect();
+    await waitFor(() => server.realtime.getConnectedSocketCount() === 11);
     const first = store.append(id);
     const second = store.append(id);
     server.publisher.notify(second);
     server.publisher.notify(first);
     server.publisher.notify(second);
-    await waitFor(() => received.every((events) => events.length === 2));
-    for (const events of received) {
+    await waitFor(() => received.slice(1).every((events) => events.length === 2));
+    assert.equal(received[0].length, 0);
+    for (const events of received.slice(1)) {
       assert.deepEqual(events.map((e) => e.seq), [1, 2]);
       assert.equal(events[1].instanceId, id);
       assert.equal(events[1].generation, 1);
       assert.equal(events[1].matchState.state.innings[0].score, 2);
     }
     await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.ok(received.every((events) => events.length === 2));
+    assert.ok(received.slice(1).every((events) => events.length === 2));
+    const cpu = process.cpuUsage(cpuBefore);
+    console.info(`[socket-polling-smoke] clients=12 connected=11 deliveriesPerConnectedClient=2 duplicates=0 rssDeltaBytes=${process.memoryUsage().rss - rssBefore} cpuMs=${(cpu.user + cpu.system) / 1000} elapsedMs=${Math.round(performance.now() - startedAt)}`);
   } finally { await server.close(); }
 });
 
