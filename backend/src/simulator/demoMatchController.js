@@ -622,10 +622,17 @@ export function createDemoMatchController(options = {}) {
     return true;
   }
 
+  async function stopAndDrain() {
+    const orchestrator = activeOrchestrator;
+    stop();
+    await orchestrator?.waitForPendingPersistence?.();
+  }
+
   return {
     start,
     recoverAndStart,
     stop,
+    stopAndDrain,
     getStatus: () => status,
     isRunning: () => status === CONTROLLER_STATUS.RUNNING,
     isRecycling: () => status === CONTROLLER_STATUS.RECYCLING,

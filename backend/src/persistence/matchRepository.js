@@ -119,6 +119,11 @@ export function createMatchRepository(prismaClient, options = {}) {
     }
 
     const { event, matchCompleted } = deliveryResult;
+    if (!Number.isSafeInteger(event.seq) || event.seq < 1) {
+      throw new PersistenceError("Delivery sequence must be a positive integer.", {
+        code: "INVALID_SEQUENCE",
+      });
+    }
     const activeInnings = match.state.innings.find(
       (entry) => entry.inningsNumber === event.inningsNumber
     );
@@ -135,7 +140,7 @@ export function createMatchRepository(prismaClient, options = {}) {
     const snapshotPayload = serializeMatchSnapshot(match);
 
     try {
-      return await prismaClient.$transaction(async (tx) => {
+      const committed = await prismaClient.$transaction(async (tx) => {
         const existingInnings = await tx.innings.findUnique({
           where: {
             matchId_inningsNumber: {
@@ -160,7 +165,7 @@ export function createMatchRepository(prismaClient, options = {}) {
         });
 
         const createdDelivery = await tx.delivery.create({
-          data: deliveryData,
+          data: { ...deliveryData, matchState: snapshotPayload },
         });
 
         await tx.innings.update({
@@ -188,6 +193,7 @@ export function createMatchRepository(prismaClient, options = {}) {
           where: {
             matchId,
             version: expectedVersion,
+            lastSeq: event.seq - 1,
           },
           data: {
             schemaVersion: SNAPSHOT_SCHEMA_VERSION,
@@ -208,6 +214,18 @@ export function createMatchRepository(prismaClient, options = {}) {
           lastSeq: event.seq,
         };
       }, transactionOptions);
+      // The transaction promise resolves only after commit. Notification failure
+      // cannot turn an already committed delivery into a failed transaction.
+      if (typeof options.onDeliveryCommitted === "function") {
+        try {
+          Promise.resolve(options.onDeliveryCommitted(committed)).catch((error) => {
+            (options.logger ?? console).error("Delivery notification failed", error);
+          });
+        } catch (error) {
+          (options.logger ?? console).error("Delivery notification failed", error);
+        }
+      }
+      return committed;
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new PersistenceError(
@@ -474,6 +492,22 @@ export function createMatchRepository(prismaClient, options = {}) {
     });
   }
 
+  async function getLatestDelivery(matchId, through = undefined) {
+    return prismaClient.delivery.findFirst({
+      where: { matchId, ...(through === undefined ? {} : { seq: { lte: through } }) },
+      orderBy: { seq: "desc" },
+    });
+  }
+
+  async function getDeliveryPage(matchId, { after, through, limit }) {
+    return prismaClient.delivery.findMany({
+      where: { matchId, seq: { gt: after, lte: through } },
+      orderBy: { seq: "asc" },
+      take: limit,
+      include: { innings: { select: { inningsNumber: true } } },
+    });
+  }
+
   return {
     createMatchInstance,
     commitDelivery,
@@ -484,5 +518,7 @@ export function createMatchRepository(prismaClient, options = {}) {
     findLatestMatchByLogicalId,
     getDeliverySequenceSummary,
     getMatchDeliveries,
+    getLatestDelivery,
+    getDeliveryPage,
   };
 }

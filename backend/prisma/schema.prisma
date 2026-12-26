@@ -149,6 +149,8 @@ model Delivery {
   incomingBatterId  String?     @db.VarChar(64)
   battersCrossed    Boolean     @default(false)
   occurredAt        DateTime?
+  // State immediately after this delivery, retained for ordered replay.
+  matchState        Json?
   createdAt         DateTime    @default(now())
 
   // Restrict preserves append-only ball-by-ball match history.

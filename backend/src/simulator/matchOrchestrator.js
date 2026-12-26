@@ -104,6 +104,8 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
   let snapshotVersion = persistence?.initialVersion ?? 0;
   let lastError = null;
   let activeWorker = null;
+  let pendingPersistenceDrain = Promise.resolve();
+  const pendingPersistence = new Set();
   let breakTimer = null;
   let lifecycleToken = 0;
   let completionNotified = false;
@@ -120,6 +122,7 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
     const worker = activeWorker;
     activeWorker = null;
     if (worker) {
+      pendingPersistenceDrain = Promise.resolve(worker.waitForPendingPersistence?.());
       worker.stop();
     }
   }
@@ -330,13 +333,15 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
         typeof persistence.repository.persistInningsTransition === "function"
       ) {
         const matchId = persistence.matchId ?? instanceId ?? nextMatch.state.matchId;
-        Promise.resolve(
+        const transitionPromise = Promise.resolve(
           persistence.repository.persistInningsTransition({
             matchId,
             expectedVersion: snapshotVersion,
             match: nextMatch,
           })
-        )
+        );
+        pendingPersistence.add(transitionPromise);
+        transitionPromise
           .then((transitionResult) => {
             isTransitioning = false;
             if (token !== lifecycleToken || status !== ORCHESTRATOR_STATUS.INNINGS_BREAK) {
@@ -367,7 +372,8 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
           .catch((error) => {
             isTransitioning = false;
             handleOrchestratorError(token, error, "persistence");
-          });
+          })
+          .finally(() => pendingPersistence.delete(transitionPromise));
         return;
       }
 
@@ -543,5 +549,10 @@ export function createMatchOrchestrator(initialMatch, options = {}) {
     getNextSeq: () => nextSeq,
     getLastSeq: () => lastSeq,
     getSnapshotVersion: () => snapshotVersion,
+    async waitForPendingPersistence() {
+      await pendingPersistenceDrain;
+      await activeWorker?.waitForPendingPersistence?.();
+      await Promise.allSettled([...pendingPersistence]);
+    },
   };
 }

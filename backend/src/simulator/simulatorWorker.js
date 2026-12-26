@@ -380,6 +380,7 @@ export function createSimulatorWorker(initialMatch, options = {}) {
   let runToken = 0;
   let matchCompletionNotified = false;
   let pendingCommit = null;
+  let pendingCommitPromise = null;
   let ambiguousCommit = null;
 
   function notifyMatchComplete(payload) {
@@ -777,6 +778,7 @@ export function createSimulatorWorker(initialMatch, options = {}) {
           });
         } catch (syncError) {
           pendingCommit = null;
+          pendingCommitPromise = null;
           deferredCommit = false;
           if (isAmbiguousCommitError(syncError)) {
             ambiguousCommit = {
@@ -795,7 +797,9 @@ export function createSimulatorWorker(initialMatch, options = {}) {
           return;
         }
 
-        Promise.resolve(persistPromise).then(
+        pendingCommitPromise = Promise.resolve(persistPromise);
+
+        pendingCommitPromise.then(
           (commitResult) => {
             const validationError = validateCommitResult(commitResult, {
               matchId,
@@ -805,6 +809,7 @@ export function createSimulatorWorker(initialMatch, options = {}) {
             });
 
             pendingCommit = null;
+            pendingCommitPromise = null;
 
             if (validationError) {
               // Resolved with invalid payload: DB outcome is ambiguous; do not advance or blindly retry.
@@ -843,6 +848,7 @@ export function createSimulatorWorker(initialMatch, options = {}) {
           },
           (error) => {
             pendingCommit = null;
+            pendingCommitPromise = null;
             if (isAmbiguousCommitError(error)) {
               ambiguousCommit = {
                 deliveryId,
@@ -989,5 +995,10 @@ export function createSimulatorWorker(initialMatch, options = {}) {
     getNextSeq: () => nextSeq,
     getLastSeq: () => lastSeq,
     getSnapshotVersion: () => snapshotVersion,
+    async waitForPendingPersistence() {
+      const pending = pendingCommitPromise;
+      if (!pending) return;
+      try { await pending; } catch { /* The worker records commit errors for recovery. */ }
+    },
   };
 }

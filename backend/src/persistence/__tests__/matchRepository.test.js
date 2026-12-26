@@ -26,6 +26,7 @@ import {
   SNAPSHOT_SCHEMA_VERSION,
   createMatchRepository,
 } from "../index.js";
+import { createDeliveryReplayService, createDeliveryPublisher } from "../../realtime/index.js";
 
 function createFakePrisma({ failOn = null } = {}) {
   let state = {
@@ -166,7 +167,8 @@ function createFakePrisma({ failOn = null } = {}) {
         async updateMany({ where, data }) {
           maybeFail("matchSnapshot.updateMany");
           const existing = db.snapshots.get(where.matchId);
-          if (!existing || existing.version !== where.version) {
+          if (!existing || existing.version !== where.version ||
+              (where.lastSeq !== undefined && existing.lastSeq !== where.lastSeq)) {
             return { count: 0 };
           }
           const updated = { ...existing, ...data };
@@ -215,19 +217,24 @@ function createFakePrisma({ failOn = null } = {}) {
       },
     },
     delivery: {
-      async findMany({ where }) {
+      async findMany({ where, take, include }) {
         return [...state.deliveries.values()]
           .filter((d) => {
             if (where.matchId && d.matchId !== where.matchId) {
               return false;
             }
+            if (where.seq && (d.seq <= where.seq.gt || d.seq > where.seq.lte)) return false;
             if (where.innings?.inningsNumber !== undefined) {
               const inn = state.innings.get(d.inningsId);
               return inn?.inningsNumber === where.innings.inningsNumber;
             }
             return true;
           })
-          .sort((a, b) => a.seq - b.seq);
+          .sort((a, b) => a.seq - b.seq)
+          .slice(0, take)
+          .map((d) => include?.innings
+            ? { ...d, innings: { inningsNumber: state.innings.get(d.inningsId)?.inningsNumber } }
+            : d);
       },
     },
   };
@@ -298,6 +305,84 @@ function buildTestMatch(matchId = "demo", configOverrides = {}) {
 }
 
 describe("Stage 5A: Match repository and atomic persistence", () => {
+  it("replays committed state after repository restart and reconciles a lost notification", async () => {
+    const prisma = createFakePrisma();
+    const repo = createMatchRepository(prisma);
+    let match = buildTestMatch();
+    await repo.createMatchInstance({ matchId: "demo-gen-1", logicalId: "demo", match });
+    for (let seq = 1; seq <= 3; seq++) {
+      const input = { batterRuns: 1, seq };
+      const result = recordDelivery(match, input);
+      await repo.commitDelivery({
+        matchId: "demo-gen-1", expectedVersion: seq - 1, match: result.match,
+        deliveryResult: result, deliveryInput: input,
+      });
+      match = result.match;
+    }
+    const restarted = createMatchRepository(prisma);
+    const replay = createDeliveryReplayService({ matchRepository: restarted });
+    const page = await replay.getPage("demo-gen-1", { since: 1, limit: 1 });
+    assert.deepEqual(page.events.map((event) => event.seq), [2]);
+    assert.equal(page.events[0].delivery.inningsNumber, 1);
+    assert.equal(page.events[0].matchState.state.innings[0].score, 2);
+    assert.equal(page.hasMore, true);
+    const published = [];
+    const publisher = createDeliveryPublisher({ replayService: replay, publish: (event) => published.push(event) });
+    try {
+      await publisher.reconcile(["demo-gen-1"]);
+      await flushPromises();
+      assert.deepEqual(published.map((event) => event.seq), [1, 2, 3]);
+      await publisher.reconcile(["demo-gen-1"]);
+      await flushPromises();
+      assert.equal(published.length, 3);
+    } finally { publisher.close(); }
+  });
+  it("notifies only after commit and never on rollback", async () => {
+    const prisma = createFakePrisma();
+    const notifications = [];
+    const repo = createMatchRepository(prisma, {
+      onDeliveryCommitted(notification) {
+        assert.equal(prisma.dump().deliveries.length, 1);
+        notifications.push(notification);
+      },
+    });
+    const initial = buildTestMatch();
+    await repo.createMatchInstance({ matchId: "demo-gen-1", logicalId: "demo", match: initial });
+    const transaction = prisma.$transaction.bind(prisma);
+    let release;
+    let entered;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const started = new Promise((resolve) => { entered = resolve; });
+    prisma.$transaction = (fn, options) => transaction(async (tx) => {
+      const result = await fn(tx);
+      entered();
+      await gate;
+      return result;
+    }, options);
+    const input = { batterRuns: 4, seq: 1 };
+    const result = recordDelivery(initial, input);
+    const pending = repo.commitDelivery({
+      matchId: "demo-gen-1", expectedVersion: 0, match: result.match,
+      deliveryResult: result, deliveryInput: input,
+    });
+    await started;
+    assert.equal(notifications.length, 0);
+    assert.equal(prisma.dump().deliveries.length, 0);
+    release();
+    await pending;
+    assert.equal(notifications.length, 1);
+    assert.deepEqual(prisma.dump().deliveries[0].matchState.state, result.match.state);
+    prisma.$transaction = transaction;
+    prisma.setFailure("matchSnapshot.updateMany");
+    const nextInput = { batterRuns: 1, seq: 2 };
+    const next = recordDelivery(result.match, nextInput);
+    await assert.rejects(repo.commitDelivery({
+      matchId: "demo-gen-1", expectedVersion: 1, match: next.match,
+      deliveryResult: next, deliveryInput: nextInput,
+    }));
+    assert.equal(notifications.length, 1);
+    assert.equal(prisma.dump().deliveries.length, 1);
+  });
   it("creates initial match instance, innings, and complete versioned runtime snapshot", async () => {
     const prisma = createFakePrisma();
     const repo = createMatchRepository(prisma);
